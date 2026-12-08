@@ -114,7 +114,10 @@ class Project:
         projects = json.loads(path.read_text(encoding="utf-8-sig"))
         require(isinstance(projects, dict) and isinstance(projects.get(name), dict),
                 "invalid_project", "Select a named project from the project configuration.")
-        item = projects[name]
+        return cls.from_dict(name, projects[name], mode)
+
+    @classmethod
+    def from_dict(cls, name, item, mode):
         fields = set(cls.__dataclass_fields__) - {"name"}
         required = {"repository", "working_directories", "allowed_paths", "verification", "instructions"}
         require(required <= item.keys() <= fields, "invalid_project", "Invalid project configuration fields.")
@@ -423,6 +426,7 @@ class EngineeringRun:
             cwd = self.root / command.cwd
             safe_path(cwd)
             self.history.show(f"[verification] Running configured command {index} in {command.cwd}")
+            self.history.event("verification_started", cycle=cycle, command=index, cwd=command.cwd)
             result, stdout, stderr = run_process(command.argv, cwd, command.timeout_seconds)
             record = {
                 "argv": list(command.argv), "cwd": command.cwd, "exit_code": result.exit_code,

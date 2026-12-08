@@ -4,6 +4,12 @@
 __pycache__/
 *.py[cod]
 /.venv/
+/.venv-web/
+/.tools/
+/.agentbridge-web/
+/web/node_modules/
+/web/dist/
+*.tsbuildinfo
 .env
 .env.*
 *.local.json

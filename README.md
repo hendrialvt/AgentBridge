@@ -1,6 +1,36 @@
-# AgentBridge v0.2
+# AgentBridge v0.3
 
 AgentBridge connects Antigravity and Codex on Windows using Python 3.12 and the standard library. It reads structured Codex verdicts, tracks each provider’s usage, and keeps private run history locally. The original proof of concept remains in `bridge.ps1`.
+
+## Start the local control center
+
+Install Python 3.12 and Node.js 22.12 or later with npm. The dashboard uses FastAPI 0.135.1, Uvicorn 0.41.0, React 19.2.4, TypeScript 5.9.3, Vite 7.3.1, and Tailwind CSS 4.2.1. Python dependency pins are in `requirements-web.txt` and frontend dependency pins are in `web/package-lock.json`.
+
+```powershell
+Set-Location -LiteralPath 'C:\Users\Dinovaa\Desktop\AgentBridge'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-web.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-web.ps1
+```
+
+Open [http://127.0.0.1:8765](http://127.0.0.1:8765). On the first start, AgentBridge creates a local access key. In another PowerShell window opened in the repository, read your key and enter it in the dashboard sign-in form.
+
+```powershell
+Get-Content -LiteralPath .\.agentbridge-web\access-key
+```
+
+Keep that file private. The browser uses an HTTP-only, same-site session cookie, and you must sign in again after restarting the server or when the session expires. The server binds to IPv4 loopback and validates Host and Origin. Keep it on the local machine.
+
+Register a repository on **Projects**, then choose a mode and enter an assignment on **Workspace**. **Dry run** validates local setup without calling either agent. To start a live execution, check the authorization box and select **Start execution**. Existing CLI runs are readable in **History**. Web-started runs can be monitored and cancelled from **Live execution**, including after reopening the tab.
+
+The dashboard stores projects in the same ignored `projects.local.json` used by the CLI. Dashboard defaults and job state are under `.agentbridge-web\`. The storage settings accept optional subfolder names inside the ignored `runs\` and `worktrees\` directories. Verification commands must be explicitly configured with native executables and argument arrays. The web API rejects shell executables, direct Git commands, and inline interpreter evaluation. For Python, use a verifier such as `python.exe -B -m unittest` with an absolute executable path instead of the CLI demo’s inline Python command.
+
+The dashboard permits one active run and shares the live-execution lock with the CLI. It streams controller events and labels agent responses separately. A surviving worker continues across a browser or backend restart. A worker that stopped without a result is marked interrupted, and AgentBridge does not replay model calls. Cancellation uses the engine’s Windows process-tree termination. Programs that detach from that tree may survive forced termination.
+
+Git worktrees isolate Git changes. Antigravity’s terminal sandbox does not establish filesystem confinement to the worktree, so use trusted, disposable targets without sensitive data. Verification commands run with the local account’s permissions. History contains sanitized logs. Large diff previews can be truncated in the dashboard, with the original artifact retained locally. Manual acceptance commands are available for copying.
+
+### Review profiles
+
+Choose **Practical**, **Standard**, or **Strict** on Workspace, or pass `--review-profile PRACTICAL`, `--review-profile STANDARD`, or `--review-profile STRICT` through the CLI. Standard is the default. Every profile instructs Codex to respect explicit acceptance requirements and report genuine security defects. DEVELOP approval requires successful configured verification under every profile.
 
 ## Discuss
 
@@ -109,7 +139,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Worktree commit failed.' }
 ## Test
 
 ```powershell
-py -3.12 -m unittest -v
+.\.venv-web\Scripts\python.exe -m unittest -v
+Push-Location .\web
+npm.cmd run typecheck
+npm.cmd run build
+Pop-Location
 ```
 
 Tests use mocked agents, local verification commands, and temporary Git repositories. They make no live AI calls.

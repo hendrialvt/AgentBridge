@@ -1,0 +1,288 @@
+"""Single-origin FastAPI application served on Windows loopback."""
+
+import asyncio
+from contextlib import asynccontextmanager
+import hmac
+import json
+from os.path import expandvars
+from pathlib import Path
+import secrets
+from time import monotonic
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+
+from agentbridge import History, REVIEW_PROFILES, ROOT
+from bridge_lock import Lease
+from bridge_projects import ProjectError, safe_path
+from control_center.execution import ACTIVE, BusyError, ExecutionManager
+from control_center.storage import Projects, RunHistory
+
+
+PORT = 8765
+SESSION_SECONDS = 8 * 3600
+SESSION_COOKIE = "agentbridge_session"
+
+
+class Login(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    key: str = Field(min_length=1, max_length=256)
+
+
+class Submission(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    assignment: str = Field(min_length=1, max_length=12000)
+    mode: Literal["discuss", "develop", "audit"]
+    project: str | None = Field(default=None, max_length=64)
+    antigravity_model: str | None = Field(default=None, max_length=120)
+    codex_model: str | None = Field(default=None, max_length=120)
+    codex_reasoning_effort: Literal["minimal", "low", "medium", "high", "xhigh"] | None = None
+    max_review_cycles: Literal[1, 2] | None = None
+    review_profile: Literal["PRACTICAL", "STANDARD", "STRICT"] = "STANDARD"
+    base_ref: str | None = Field(default=None, max_length=200)
+    dry_run: StrictBool = False
+    authorized: StrictBool = False
+
+
+def access_key(root):
+    path = root / ".agentbridge-web" / "access-key"
+    safe_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("x", encoding="ascii") as stream:
+            stream.write(secrets.token_urlsafe(32) + "\n")
+    except FileExistsError:
+        pass
+    return path.read_text(encoding="ascii").strip()
+
+
+def create_app(root=ROOT, *, manager=None, frontend=None):
+    projects = Projects(root)
+    history = RunHistory(root)
+    manager = ExecutionManager(root) if manager is None else manager
+    frontend = ROOT / "web" / "dist" if frontend is None else frontend
+    sessions = {}
+    key = None
+
+    @asynccontextmanager
+    async def lifespan(app):
+        nonlocal key
+        safe_path(projects.private)
+        with Lease(projects.private / "server.lock") as acquired:
+            if not acquired:
+                raise RuntimeError("An AgentBridge control center is already running.")
+            key = access_key(root)
+            # Reconcile the last job without relaunching a worker.
+            manager.active()
+            yield
+            sessions.clear()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        headers = request.headers
+        host = headers.get("host")
+        origin = headers.get("origin")
+        if len(headers.getlist("host")) != 1 or host not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
+            return JSONResponse({"detail": "Invalid local Host header."}, status_code=400)
+        if len(headers.getlist("origin")) > 1 or (origin is not None and origin != f"http://{host}"):
+            return JSONResponse({"detail": "Cross-origin requests are disabled."}, status_code=403)
+        if request.method not in ("GET", "HEAD"):
+            if origin is None or headers.get("x-agentbridge") != "local-ui":
+                return JSONResponse({"detail": "Missing same-origin request proof."}, status_code=403)
+            length = headers.get("content-length", "")
+            if not length.isdigit() or int(length) > 128_000:
+                return JSONResponse({"detail": "Invalid request size."}, status_code=413)
+        if request.url.path.startswith("/api/") and request.url.path != "/api/login":
+            if sessions.get(request.cookies.get(SESSION_COOKIE), 0) <= monotonic():
+                return JSONResponse({"detail": "Sign in to AgentBridge."}, status_code=401)
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        )
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        return JSONResponse({"detail": "Invalid request fields."}, status_code=422)
+
+    @app.exception_handler(ValueError)
+    @app.exception_handler(TypeError)
+    @app.exception_handler(OSError)
+    async def invalid_configuration(request, exc):
+        message = str(exc) if isinstance(exc, ProjectError) else "Invalid local configuration or unavailable files."
+        # These services raise fixed validation messages. Avoid reflecting OS errors,
+        # parse exceptions or any submitted field values.
+        if type(exc) is ValueError:
+            message = str(exc)
+        return JSONResponse({"detail": History.redact(message)}, status_code=400)
+
+    @app.exception_handler(BusyError)
+    async def busy(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(KeyError)
+    async def missing(request, exc):
+        return JSONResponse({"detail": "Run or artifact not found."}, status_code=404)
+
+    @app.post("/api/login")
+    async def login(body: Login, request: Request, response: Response):
+        if key is None or not hmac.compare_digest(body.key.encode(), key.encode()):
+            raise HTTPException(401, "Invalid local access key.")
+        now = monotonic()
+        for item in [item for item, deadline in sessions.items() if deadline <= now]:
+            del sessions[item]
+        sessions.pop(request.cookies.get(SESSION_COOKIE), None)
+        token = secrets.token_urlsafe(32)
+        sessions[token] = now + SESSION_SECONDS
+        response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_SECONDS, httponly=True, samesite="strict")
+        return {"authenticated": True}
+
+    @app.get("/api/session")
+    def session():
+        return {"authenticated": True}
+
+    def recent_with_states():
+        runs = {run["id"]: run for run in history.recent()}
+        for run_id, state in manager.states().items():
+            if state is None:
+                continue
+            summary = runs.setdefault(run_id, {
+                "id": run_id, "mode": state["mode"], "project": state["project"],
+                "started": state["submitted"], "result": {}, "config": {},
+            })
+            summary["state"] = state
+        return [runs[run_id] for run_id in sorted(runs, reverse=True)]
+
+    @app.post("/api/logout")
+    async def logout(request: Request, response: Response):
+        sessions.pop(request.cookies.get(SESSION_COOKIE), None)
+        response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="strict")
+        return {"authenticated": False}
+
+    @app.get("/api/overview")
+    def overview():
+        settings = projects.settings()
+        config = settings["engine"]
+        active = manager.active()
+        return {
+            "agents": {agent: Path(expandvars(config[f"{agent}_executable"])).is_file()
+                       for agent in ("antigravity", "codex")},
+            "active": active, "cli_active": not active and manager.engine_busy(), "recent": recent_with_states()[:8],
+            "usage": history.usage()["provider"],
+        }
+
+    @app.get("/api/settings")
+    def get_settings():
+        return History.redact(projects.settings())
+
+    @app.put("/api/settings")
+    def put_settings(body: dict):
+        return History.redact(projects.set_settings(body))
+
+    @app.get("/api/projects")
+    def list_projects():
+        return History.redact(projects.list())
+
+    @app.put("/api/projects/{name}")
+    def put_project(name: str, body: dict):
+        return History.redact(projects.save(name, body))
+
+    @app.get("/api/profiles")
+    def profiles():
+        return REVIEW_PROFILES
+
+    @app.post("/api/runs", status_code=202)
+    def submit(body: Submission):
+        data = body.model_dump()
+        if not body.assignment.strip():
+            raise HTTPException(400, "Enter an assignment.")
+        if body.base_ref is not None and (body.mode != "audit" or not body.base_ref.strip()):
+            raise HTTPException(400, "A diff base is only available in AUDIT.")
+        if not body.dry_run and not body.authorized:
+            raise HTTPException(403, "Explicit owner authorization is required.")
+        return manager.start(projects.prepare(data))
+
+    @app.get("/api/runs")
+    def list_runs():
+        return recent_with_states()
+
+    @app.get("/api/runs/{run_id}")
+    def run_details(run_id: str):
+        state = manager.state(run_id)
+        try:
+            details = history.details(run_id)
+        except KeyError:
+            if state is None:
+                raise
+            details = {"id": run_id, "mode": state["mode"], "project": state["project"],
+                       "artifacts": [], "events": [], "result": {}, "config": {}}
+        return details | {"state": state}
+
+    @app.get("/api/runs/{run_id}/artifacts/{name}")
+    def run_artifact(run_id: str, name: str):
+        return history.artifact(history.locate(run_id), name)
+
+    @app.post("/api/runs/{run_id}/cancel", status_code=202)
+    def cancel(run_id: str):
+        return manager.cancel(run_id)
+
+    @app.get("/api/runs/{run_id}/events")
+    async def stream_events(run_id: str, request: Request):
+        run_details(run_id)
+        cursor = request.headers.get("last-event-id", "0")
+        if not cursor.isdecimal() or len(cursor) > 12:
+            raise HTTPException(400, "Invalid event cursor.")
+
+        async def stream():
+            delivered = int(cursor)
+            heartbeat = monotonic()
+            while not await request.is_disconnected():
+                if sessions.get(request.cookies.get(SESSION_COOKIE), 0) <= monotonic():
+                    return
+                details = run_details(run_id)
+                events = details["events"]
+                for index, event in enumerate(events[delivered:], delivered + 1):
+                    yield f"id: {index}\nevent: record\ndata: {json.dumps(event)}\n\n"
+                    delivered = index
+                state = details.get("state")
+                if (state and state["status"] not in ACTIVE) or (state is None and details["result"]):
+                    yield f"event: done\ndata: {json.dumps(state or {'status': 'finished'})}\n\n"
+                    return
+                if monotonic() - heartbeat >= 10:
+                    yield ": keep-alive\n\n"
+                    heartbeat = monotonic()
+                await asyncio.sleep(0.4)
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"X-Accel-Buffering": "no"})
+
+    @app.get("/api/usage")
+    def usage():
+        return history.usage()
+
+    if (frontend / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        if not (frontend / "index.html").is_file():
+            return Response("Build the frontend with setup-web.ps1.", media_type="text/plain", status_code=503)
+        return FileResponse(frontend / "index.html")
+
+    return app
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(create_app(), host="127.0.0.1", port=PORT, proxy_headers=False, access_log=False)

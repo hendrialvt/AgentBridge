@@ -1,0 +1,269 @@
+import { useState, type FormEvent } from 'react'
+import { ArrowRight, CircleHelp, FlaskConical, FolderGit2, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react'
+import { api, useLoad, type Effort, type EngineConfig, type Job, type Mode, type Project, type Settings } from './api'
+import { Blank, Button, EffortSelect, ErrorText, Field, ModelInput, PageTop, Panel } from './ui'
+
+const lines = (value: string) => value.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+const initialProject: Project = { repository: '', working_directories: ['.'], allowed_paths: [],
+  instructions: '', verification: [] }
+
+export function ProjectsPage() {
+  const { data, error } = useLoad<Record<string, Project>>('/projects')
+  const [saved, setSaved] = useState<Record<string, Project>>({})
+  const [selection, setSelection] = useState('')
+  const [draft, setDraft] = useState<Project>(initialProject)
+  const [name, setName] = useState('')
+  const [feedback, setFeedback] = useState({ error: '', success: '' })
+  const [busy, setBusy] = useState(false)
+  const [pathDraft, setPathDraft] = useState({ working: '.', allowed: '' })
+  const projects = { ...data, ...saved }
+  const open = (id: string) => {
+    const value = projects[id] || initialProject
+    setSelection(id)
+    setName(id)
+    setDraft(structuredClone(value))
+    setPathDraft({ working: value.working_directories.join('\n'), allowed: value.allowed_paths.join('\n') })
+    setFeedback({ error: '', success: '' })
+  }
+  const edit = <K extends keyof Project>(key: K, value: Project[K]) =>
+    setDraft(current => ({ ...current, [key]: value }))
+  const save = async (event: FormEvent) => {
+    event.preventDefault()
+    setBusy(true)
+    setFeedback({ error: '', success: '' })
+    try {
+      const value = await api<Project>('/projects/' + encodeURIComponent(name), 'PUT', {
+        ...draft, working_directories: lines(pathDraft.working), allowed_paths: lines(pathDraft.allowed),
+        antigravity_model: draft.antigravity_model || null, codex_model: draft.codex_model || null,
+        codex_reasoning_effort: draft.codex_reasoning_effort || null,
+      })
+      setSaved(current => ({ ...current, [name]: value }))
+      setSelection(name)
+      setFeedback({ error: '', success: 'Project configuration saved.' })
+    } catch (reason) { setFeedback({ error: (reason as Error).message, success: '' }) }
+    finally { setBusy(false) }
+  }
+  return <>
+    <PageTop title="Projects" text="Configure local repositories, source scope, and verification." />
+    <ErrorText>{error}</ErrorText>
+    <div className="project-layout">
+      <Panel title="Registered projects" action={<Button tone="quiet" onClick={() => open('')} aria-label="New project"><Plus size={16} /></Button>}>
+        <div className="project-list">
+          <button type="button" className={selection === '' ? 'selected' : ''} onClick={() => open('')}>
+            <Plus size={16} /> New project
+          </button>
+          {Object.entries(projects).map(([id, project]) =>
+            <button type="button" className={selection === id ? 'selected' : ''} key={id} onClick={() => open(id)}>
+              <FolderGit2 size={16} /><span><strong>{id}</strong><small title={project.repository}>{project.repository}</small></span>
+            </button>)}
+        </div>
+      </Panel>
+      <form className="stack" onSubmit={save}>
+        <Panel title={selection ? 'Edit ' + selection : 'Register repository'}>
+          <div className="panel-body form-grid">
+            <Field label="Project name"><input required value={name} disabled={Boolean(selection)} onChange={e => setName(e.target.value)} /></Field>
+            <Field label="Repository path"><input className="mono" required value={draft.repository}
+              placeholder="C:\\Projects\\my-repository" onChange={e => edit('repository', e.target.value)} /></Field>
+            <Field label="Working directories" hint="One repository-relative directory per line. The first is the agent starting directory.">
+              <textarea rows={3} value={pathDraft.working} onChange={e => setPathDraft(old => ({ ...old, working: e.target.value }))} />
+            </Field>
+            <Field label="Allowed source paths" hint="One path per line. Use a trailing slash for a subtree.">
+              <textarea rows={3} required value={pathDraft.allowed} onChange={e => setPathDraft(old => ({ ...old, allowed: e.target.value }))} />
+            </Field>
+            <div className="full"><Field label="Project instructions"><textarea rows={4} value={draft.instructions}
+              onChange={e => edit('instructions', e.target.value)} /></Field></div>
+          </div>
+        </Panel>
+        <Panel title="Verification commands" action={<Button onClick={() => edit('verification',
+          [...draft.verification, { cwd: '.', argv: [], timeout_seconds: 120 }])}><Plus size={14} /> Add command</Button>}>
+          <div className="panel-body stack">
+            {draft.verification.length === 0 && <Blank>DEVELOP requires at least one verification command.</Blank>}
+            {draft.verification.map((command, index) => {
+              const update = (value: typeof command) => edit('verification', draft.verification.map((old, i) => i === index ? value : old))
+              return <div className="command-form form-grid" key={index}>
+                <div className="full command-title"><strong>Command {index + 1}</strong><Button tone="quiet"
+                  onClick={() => edit('verification', draft.verification.filter((_, i) => i !== index))}
+                  aria-label={'Remove command ' + (index + 1)}><Trash2 size={15} /></Button></div>
+                <Field label="Working directory"><input required value={command.cwd} onChange={e => update({ ...command, cwd: e.target.value })} /></Field>
+                <Field label="Timeout in seconds"><input type="number" min={1} max={86400} required value={command.timeout_seconds}
+                  onChange={e => update({ ...command, timeout_seconds: e.target.valueAsNumber })} /></Field>
+                <div className="full"><Field label="Arguments" hint="Enter the absolute executable path first, then one argument per line. No shell or inline evaluation.">
+                  <textarea className="mono" rows={4} required value={command.argv.join('\n')}
+                    onChange={e => update({ ...command, argv: e.target.value.split(/\r?\n/) })} />
+                </Field></div>
+              </div>
+            })}
+          </div>
+        </Panel>
+        <Panel title="Default models">
+          <div className="panel-body form-grid three">
+            <Field label="Antigravity"><ModelInput agent="antigravity" value={draft.antigravity_model || ''} placeholder="Use dashboard default"
+              change={value => edit('antigravity_model', value)} /></Field>
+            <Field label="Codex"><ModelInput agent="codex" value={draft.codex_model || ''} placeholder="Use dashboard default"
+              change={value => edit('codex_model', value)} /></Field>
+            <Field label="Reviewer reasoning"><EffortSelect inherit value={draft.codex_reasoning_effort || ''}
+              change={value => edit('codex_reasoning_effort', value as Effort)} /></Field>
+          </div>
+        </Panel>
+        <ErrorText>{feedback.error}</ErrorText>
+        <div className="form-actions"><span role="status">{feedback.success || 'Saving a project does not authorize a run.'}</span>
+          <Button type="submit" tone="primary" disabled={busy}><Save size={15} /> {busy ? 'Validating…' : 'Save project'}</Button></div>
+      </form>
+    </div>
+  </>
+}
+
+export function Workspace({ open }: { open: (id: string) => void }) {
+  const projects = useLoad<Record<string, Project>>('/projects')
+  const profiles = useLoad<Record<string, string>>('/profiles')
+  const settings = useLoad<Settings>('/settings')
+  const [mode, setMode] = useState<Mode>('discuss')
+  const [project, setProject] = useState('')
+  const [assignment, setAssignment] = useState('')
+  const [agy, setAgy] = useState('')
+  const [codex, setCodex] = useState('')
+  const [effort, setEffort] = useState('')
+  const [cycles, setCycles] = useState('')
+  const [profile, setProfile] = useState('STANDARD')
+  const [base, setBase] = useState('')
+  const [authorized, setAuthorized] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const change = <T,>(setter: (value: T) => void, value: T) => {
+    setter(value)
+    setAuthorized(false)
+  }
+  const submit = async (preview: boolean) => {
+    setBusy(true)
+    setError('')
+    try {
+      const job = await api<Job>('/runs', 'POST', {
+        assignment, mode, project: mode === 'discuss' ? null : project || null,
+        antigravity_model: agy || null, codex_model: codex || null, codex_reasoning_effort: effort || null,
+        max_review_cycles: cycles ? Number(cycles) : null, review_profile: profile,
+        base_ref: mode === 'audit' ? base || null : null, dry_run: preview, authorized: preview ? false : authorized,
+      })
+      open(job.id)
+    } catch (reason) { setError((reason as Error).message) }
+    finally { setBusy(false) }
+  }
+  const current = mode === 'discuss' ? undefined : projects.data?.[project]
+  const limits = mode === 'audit' ? 1 : Number(cycles || settings.data?.engine.max_review_cycles || 1) * 2
+  const ready = Boolean(assignment.trim() && (mode === 'discuss' || project))
+  return <>
+    <PageTop title="Workspace" text="Prepare an assignment and choose how the agents should collaborate." />
+    <ErrorText>{error || projects.error || profiles.error || settings.error}</ErrorText>
+    <div className="workspace-layout">
+      <div className="stack">
+        <Panel title="Assignment">
+          <div className="panel-body stack">
+            <div className="form-grid">
+              <Field label="Operating mode"><select value={mode} onChange={e => change(setMode, e.target.value as Mode)}>
+                <option value="discuss">DISCUSS · Advisory proposal</option><option value="develop">DEVELOP · Isolated implementation</option>
+                <option value="audit">AUDIT · Independent review</option>
+              </select></Field>
+              <Field label="Project"><select value={mode === 'discuss' ? '' : project} disabled={mode === 'discuss'}
+                onChange={e => change(setProject, e.target.value)}>
+                <option value="">{mode === 'discuss' ? 'AgentBridge workspace' : 'Choose a registered project'}</option>
+                {Object.keys(projects.data || {}).map(name => <option key={name}>{name}</option>)}
+              </select></Field>
+            </div>
+            {mode === 'audit' && <Field label="Diff base" hint="Optional commit or Git ref. Defaults to HEAD.">
+              <input className="mono" value={base} onChange={e => change(setBase, e.target.value)} /></Field>}
+            <Field label="Owner assignment"><textarea className="assignment-input" rows={9} value={assignment} maxLength={12000}
+              placeholder="Describe the task, desired behavior, and acceptance criteria."
+              onChange={e => change(setAssignment, e.target.value)} /></Field>
+          </div>
+        </Panel>
+        <Panel title="Models and review">
+          <div className="panel-body form-grid">
+            {mode !== 'audit' && <Field label="Antigravity model"><ModelInput agent="antigravity" value={agy} change={value => change(setAgy, value)}
+              placeholder={current?.antigravity_model || settings.data?.engine.antigravity_model} /></Field>}
+            <Field label="Codex model"><ModelInput agent="codex" value={codex} change={value => change(setCodex, value)}
+              placeholder={current?.codex_model || settings.data?.engine.codex_model} /></Field>
+            <Field label="Reviewer reasoning"><EffortSelect inherit value={effort} change={value => change(setEffort, value)} /></Field>
+            <Field label="Review profile"><select value={profile} onChange={e => change(setProfile, e.target.value)}>
+              {['PRACTICAL', 'STANDARD', 'STRICT'].map(value => <option key={value}>{value}</option>)}
+            </select></Field>
+            {mode !== 'audit' && <Field label="Maximum review cycles"><select value={cycles} onChange={e => change(setCycles, e.target.value)}>
+              <option value="">Use default</option><option value="1">1 review cycle</option><option value="2">2 review cycles</option>
+            </select></Field>}
+          </div>
+        </Panel>
+      </div>
+      <div className="stack">
+        <Panel title="Execution">
+          <div className="panel-body stack">
+            <div className="limit-display"><span>Agent invocation limit</span><strong>{limits}</strong></div>
+            <div className="notice"><ShieldCheck size={17} /><span>{mode === 'develop'
+              ? 'Changes stay in a Git worktree. Antigravity filesystem confinement is not established.'
+              : 'A dry run validates the setup without calling either agent.'}</span></div>
+            <label className="authorize"><input type="checkbox" checked={authorized} onChange={e => setAuthorized(e.target.checked)} />
+              <span>Authorize live agent calls for this assignment.</span></label>
+            <Button disabled={busy || !ready} onClick={() => void submit(true)}><FlaskConical size={16} /> Dry run</Button>
+            <Button tone="primary" disabled={busy || !ready || !authorized} onClick={() => void submit(false)}>
+              {busy ? 'Submitting…' : 'Start execution'} <ArrowRight size={16} /></Button>
+          </div>
+        </Panel>
+        <div className="notice profile-note"><CircleHelp size={17} /><span>{profiles.data?.[profile] || 'Review guidance is applied by the controller.'}</span></div>
+      </div>
+    </div>
+  </>
+}
+
+export function SettingsPage() {
+  const { data, error } = useLoad<Settings>('/settings')
+  if (!data) return <><PageTop title="Settings" text="Manage dashboard defaults and local storage." />
+    {error ? <ErrorText>{error}</ErrorText> : <Blank>Loading settings…</Blank>}</>
+  return <SettingsEditor original={data} />
+}
+
+function SettingsEditor({ original }: { original: Settings }) {
+  const [draft, setDraft] = useState(original)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const update = <K extends keyof EngineConfig>(key: K, value: EngineConfig[K]) =>
+    setDraft(old => ({ ...old, engine: { ...old.engine, [key]: value } }))
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    setBusy(true); setError(''); setMessage('')
+    try { setDraft(await api<Settings>('/settings', 'PUT', draft)); setMessage('Dashboard settings saved.') }
+    catch (reason) { setError((reason as Error).message) }
+    finally { setBusy(false) }
+  }
+  return <>
+    <PageTop title="Settings" text="Manage dashboard defaults and local storage." />
+    <form className="stack" onSubmit={submit}>
+      <Panel title="Agent executables"><div className="panel-body form-grid">
+        <Field label="Antigravity executable"><input className="mono" required value={draft.engine.antigravity_executable}
+          onChange={e => update('antigravity_executable', e.target.value)} /></Field>
+        <Field label="Codex executable"><input className="mono" required value={draft.engine.codex_executable}
+          onChange={e => update('codex_executable', e.target.value)} /></Field>
+      </div></Panel>
+      <Panel title="Execution defaults"><div className="panel-body form-grid three">
+        <Field label="Antigravity model"><ModelInput agent="antigravity" value={draft.engine.antigravity_model}
+          change={value => update('antigravity_model', value)} /></Field>
+        <Field label="Codex model"><ModelInput agent="codex" value={draft.engine.codex_model}
+          change={value => update('codex_model', value)} /></Field>
+        <Field label="Reviewer reasoning"><EffortSelect value={draft.engine.codex_reasoning_effort}
+          change={value => update('codex_reasoning_effort', value as Effort)} /></Field>
+        <Field label="Default review cycles"><select value={draft.engine.max_review_cycles}
+          onChange={e => update('max_review_cycles', Number(e.target.value))}><option>1</option><option>2</option></select></Field>
+        <Field label="Invocation timeout (seconds)"><input type="number" min={1} required value={draft.engine.timeout_seconds}
+          onChange={e => update('timeout_seconds', e.target.valueAsNumber)} /></Field>
+      </div></Panel>
+      <Panel title="Storage"><div className="panel-body form-grid">
+        <Field label="Run history subfolder" hint="Optional folder name inside runs/. Existing history stays readable.">
+          <input value={draft.history_folder} onChange={e => setDraft(old => ({ ...old, history_folder: e.target.value }))} />
+        </Field>
+        <Field label="Worktree subfolder" hint="Optional folder name inside worktrees/. Existing worktrees stay in place.">
+          <input value={draft.worktree_folder} onChange={e => setDraft(old => ({ ...old, worktree_folder: e.target.value }))} />
+        </Field>
+      </div></Panel>
+      <ErrorText>{error}</ErrorText>
+      <div className="form-actions"><span role="status">{message || 'These defaults apply to runs launched from the dashboard.'}</span>
+        <Button type="submit" tone="primary" disabled={busy}><Save size={15} /> Save settings</Button></div>
+    </form>
+  </>
+}

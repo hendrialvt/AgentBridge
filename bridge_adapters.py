@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 from dataclasses import dataclass, field
+from contextvars import ContextVar
 from time import monotonic
 
 
@@ -22,6 +23,7 @@ SECRET_ENV = re.compile(
     r"api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|"
     r"auth[_-]?token|client[_-]?secret|password|passwd|credential", re.I,
 )
+CANCEL_REQUESTED = ContextVar("cancel_requested", default=None)
 
 
 @dataclass
@@ -99,14 +101,30 @@ def run_process(command, cwd, timeout, stdin=None, env=None):
     started = monotonic()
     process = None
     stdout = stderr = b""
+    cancellation = CANCEL_REQUESTED.get()
     try:
+        if cancellation is not None and cancellation():
+            raise KeyboardInterrupt
         process = subprocess.Popen(
             command, cwd=cwd, env=child_env() if env is None else env, shell=False,
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
-        stdout, stderr = process.communicate(stdin, timeout=timeout)
+        if cancellation is None:
+            stdout, stderr = process.communicate(stdin, timeout=timeout)
+        else:
+            deadline = started + timeout
+            while True:
+                if cancellation():
+                    raise KeyboardInterrupt
+                try:
+                    stdout, stderr = process.communicate(stdin, timeout=max(0, min(0.25, deadline - monotonic())))
+                    break
+                except subprocess.TimeoutExpired:
+                    if monotonic() >= deadline:
+                        raise
+                    stdin = None
     except subprocess.TimeoutExpired:
         result.fail("timeout", f"The process exceeded its {timeout:g}-second timeout.")
         stdout, stderr = stop_process(process)
