@@ -18,6 +18,10 @@ API_ENV = {
     "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_GENAI_USE_VERTEXAI", "ANTIGRAVITY_API_KEY",
 }
+SECRET_ENV = re.compile(
+    r"api[_-]?key|access[_-]?token|refresh[_-]?token|session[_-]?token|"
+    r"auth[_-]?token|client[_-]?secret|password|passwd|credential", re.I,
+)
 
 
 @dataclass
@@ -78,29 +82,36 @@ def stop_process(process):
         return b"", b""
 
 
-def invoke(command, cwd, timeout, parser, stdin=None):
+def child_env():
+    return {
+        key: os.environ[key] for key in os.environ
+        if key.upper() not in API_ENV and not SECRET_ENV.search(key)
+        and not key.upper().startswith("GIT_")
+    }
+
+
+def run_process(command, cwd, timeout, stdin=None, env=None):
     result = Response()
     started = monotonic()
     process = None
     stdout = stderr = b""
     try:
-        env = {key: value for key, value in os.environ.items() if key.upper() not in API_ENV}
         process = subprocess.Popen(
-            command, cwd=cwd, env=env, shell=False,
+            command, cwd=cwd, env=child_env() if env is None else env, shell=False,
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
         stdout, stderr = process.communicate(stdin, timeout=timeout)
     except subprocess.TimeoutExpired:
-        result.fail("timeout", f"The CLI exceeded its {timeout:g}-second timeout.")
+        result.fail("timeout", f"The process exceeded its {timeout:g}-second timeout.")
         stdout, stderr = stop_process(process)
     except KeyboardInterrupt:
         result.fail("cancelled", "The owner cancelled the request.")
         if process is not None:
             stdout, stderr = stop_process(process)
     except (OSError, ValueError):
-        result.fail("execution_failed", "The CLI could not be started or its pipes failed.")
+        result.fail("execution_failed", "The process could not be started or its pipes failed.")
         if process is not None:
             stdout, stderr = stop_process(process)
     finally:
@@ -111,6 +122,11 @@ def invoke(command, cwd, timeout, parser, stdin=None):
                 if pipe is not None:
                     pipe.close()
 
+    return result, stdout, stderr
+
+
+def invoke(command, cwd, timeout, parser, stdin=None):
+    result, stdout, stderr = run_process(command, cwd, timeout, stdin)
     diagnostic = stderr.decode("utf-8", errors="replace")
     try:
         failure = parser(stdout.decode("utf-8-sig"), result)
@@ -184,23 +200,25 @@ def parse_codex(stdout, result):
 
 
 class AntigravityAdapter:
-    def __init__(self, config, root):
+    def __init__(self, config, root, *, implement=False):
         self.config = config
         self.root = root
+        self.mode = "accept-edits" if implement else "plan"
 
     def run(self, prompt):
         command = [
             self.config.antigravity_executable, "--model", self.config.antigravity_model,
-            "--mode", "plan", "--sandbox", "--disable-slash-commands", "--output-format", "json",
+            "--mode", self.mode, "--sandbox", "--disable-slash-commands", "--output-format", "json",
             "--print=" + prompt,
         ]
         return invoke(command, self.root, self.config.timeout_seconds, parse_antigravity)
 
 
 class CodexAdapter:
-    def __init__(self, config, root):
+    def __init__(self, config, root, *, schema=None):
         self.config = config
         self.root = root
+        self.schema = schema if schema is not None else root / "review.schema.json"
 
     def run(self, prompt):
         command = [
@@ -211,6 +229,6 @@ class CodexAdapter:
             "-c", 'forced_login_method="chatgpt"',
             "-c", f'model_reasoning_effort="{self.config.codex_reasoning_effort}"',
             "--disable", "hooks", "--disable", "plugins", "--disable", "multi_agent",
-            "--output-schema", str(self.root / "review.schema.json"), "-",
+            "--output-schema", str(self.schema), "-",
         ]
         return invoke(command, self.root, self.config.timeout_seconds, parse_codex, prompt.encode("utf-8"))

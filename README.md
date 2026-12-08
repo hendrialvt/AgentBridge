@@ -1,54 +1,110 @@
-# AgentBridge v0.1
+# AgentBridge v0.2
 
-AgentBridge runs an advisory engineering discussion on Windows with Python 3.12 and the standard library. Antigravity proposes a solution, Codex independently reviews it, and AgentBridge returns the findings to the owner. With two cycles authorized, a revision request sends the previous proposal and findings back to Antigravity for one more review.
+AgentBridge connects Antigravity and Codex on Windows using Python 3.12 and the standard library. It reads structured Codex verdicts, tracks each provider’s usage, and keeps private run history locally. The original proof of concept remains in `bridge.ps1`.
 
-## Run from PowerShell
+## Discuss
 
-The two CLIs must already be installed and signed in. From the repository directory, preview a run without starting either CLI.
+The original invocation still defaults to DISCUSS. One proposal-review cycle is the default. Two cycles allow up to four sequential CLI invocations.
 
 ```powershell
 Set-Location -LiteralPath 'C:\Users\Dinovaa\Desktop\AgentBridge'
-py -3.12 .\agentbridge.py --dry-run "Propose a durable Python task queue."
+py -3.12 .\agentbridge.py --mode discuss --dry-run "Propose a durable Python task queue."
+py -3.12 .\agentbridge.py --mode discuss --execute "Propose a durable Python task queue."
 ```
 
-Authorize a real run with the default models and one proposal-review cycle.
+## Set up a disposable project
+
+Use a fresh PowerShell session from the AgentBridge directory. The commands create an ignored local demonstration repository, abort if it already exists, and use the checked-in example project configuration.
 
 ```powershell
-py -3.12 .\agentbridge.py --execute "Propose a durable Python task queue."
+$git = (Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+if (-not $git) { $git = Join-Path $env:ProgramFiles 'Git\cmd\git.exe' }
+if (-not (Test-Path -LiteralPath $git -PathType Leaf)) { throw 'Set $git to the absolute path of git.exe.' }
+$env:AGENTBRIDGE_DEMO = Join-Path (Get-Location).Path 'demo-project'
+$env:AGENTBRIDGE_PYTHON = py -3.12 -c "import sys; print(sys.executable)"
+if (Test-Path -LiteralPath $env:AGENTBRIDGE_DEMO) { throw 'demo-project already exists.' }
+New-Item -ItemType Directory -Path (Join-Path $env:AGENTBRIDGE_DEMO 'src') | Out-Null
+& $git -C $env:AGENTBRIDGE_DEMO init -b main
+@'
+def normalize(value):
+    return value
+'@ | Set-Content -Encoding ascii (Join-Path $env:AGENTBRIDGE_DEMO 'src\queue_demo.py')
+& $git -C $env:AGENTBRIDGE_DEMO add -- src/queue_demo.py
+& $git -C $env:AGENTBRIDGE_DEMO -c 'user.name=AgentBridge Demo' -c 'user.email=demo@example.invalid' commit -m 'Create demo baseline'
+if ($LASTEXITCODE -ne 0) { throw 'Demo baseline commit failed.' }
 ```
 
-Authorize up to two cycles and select the models explicitly.
+## Develop
+
+Preview a run, then explicitly authorize implementation. The dry run checks the local Git baseline without starting either agent, running verification, or changing the target repository.
 
 ```powershell
-py -3.12 .\agentbridge.py --execute --max-review-cycles 2 --antigravity-model gemini-4-hydrogen-low --codex-model gpt-6.2-sol "Propose a durable Python task queue."
+py -3.12 .\agentbridge.py --mode develop --project demo --projects .\projects.example.json --git-executable $git --dry-run "Implement normalize(value) to trim whitespace and convert to lowercase."
+py -3.12 .\agentbridge.py --mode develop --project demo --projects .\projects.example.json --git-executable $git --execute "Implement normalize(value) to trim whitespace and convert to lowercase."
 ```
 
-Edit `config.json` for defaults, or copy it to `config.local.json` and pass `--config .\config.local.json`. Executable paths must be absolute after expanding environment variables. Defaults are `gemini-4-hydrogen-medium` and `gpt-6.2-sol` with medium Codex reasoning, one cycle, and a 300-second per-call timeout.
+DEVELOP requires a clean target and uses a unique branch and worktree. It inventories tracked, staged, and untracked changes, including ignored files in the worktree. It runs the configured verification commands and sends the scoped diff, relevant source and verification results to Codex. A verification failure stops the run before review. A run is approved only after successful verification and an approved structured review. With two cycles authorized, a revision request can trigger one remediation and another verification and review.
 
-## Execution behavior
+## Audit
 
-- Calls run sequentially. One cycle allows two CLI invocations and two cycles allow four. These allowances count launches from AgentBridge. Provider quotas, billing, and any CLI-internal transport behavior are separate.
-- Codex uses its read-only shell sandbox, disabled approvals, and ChatGPT sign-in. Antigravity uses plan mode and its terminal sandbox. The installed Antigravity help does not establish a read-only guarantee.
-- The bridge runs from its own repository. Both prompts request advisory responses without tool or file operations. Agent responses cannot change the commands, models, permissions, or invocation allowance.
-- Structured verdicts are `APPROVE`, `REVISION_REQUIRED`, and `BLOCKED`. The controller validates every verdict and finding before it uses them. Stop a run with Ctrl+C.
-- AgentBridge stops on CLI failures, timeouts, cancellation, or malformed responses. It initiates no retry, model escalation, or paid API fallback. It removes common API-key and credential-selection variables from child process environments.
+AUDIT calls Codex once. By default it reviews the existing repository and its in-scope working-tree changes against HEAD. Pass `--base` to include changes relative to a specific commit or ref.
 
-PowerShell exposes the exit status in `$LASTEXITCODE`.
+```powershell
+py -3.12 .\agentbridge.py --mode audit --project demo --projects .\projects.example.json --git-executable $git --execute "Review the normalize API for edge cases."
+$auditBase = & $git -C $env:AGENTBRIDGE_DEMO rev-list --max-parents=0 HEAD
+py -3.12 .\agentbridge.py --mode audit --project demo --projects .\projects.example.json --git-executable $git --base $auditBase --execute "Review changes to normalize since the demo baseline."
+```
 
-| Code | Outcome |
+## Configure projects and models
+
+Copy `projects.example.json` to the Git-ignored `projects.local.json` for your own named projects. Set the absolute repository path, the authorized working directories, allowed source paths, verification commands, and instructions. Use forward slashes for repository-relative paths, with a trailing slash for an allowed subtree. The first working directory is the agent’s starting directory. Verification `cwd` values must match an authorized working directory. Every verification command takes an argument array whose first entry is an absolute native executable path.
+
+Agent defaults come from `config.json` or a file passed with `--config`. A named project can override both models and reviewer reasoning. CLI options take precedence. Defaults are `gemini-4-hydrogen-medium` and `gpt-6.2-sol` with medium reasoning and a 300-second per-call timeout.
+
+```powershell
+py -3.12 .\agentbridge.py --mode develop --project demo --projects .\projects.example.json --git-executable $git --max-review-cycles 2 --antigravity-model gemini-4-hydrogen-medium --codex-model gpt-6.2-sol --codex-reasoning-effort high --dry-run "Implement normalize(value) to trim whitespace and convert to lowercase."
+```
+
+## Inspect and manually accept changes
+
+After a development run, read the worktree and branch printed in the terminal or saved in `result.json`. From AgentBridge, this selects the latest saved development run with a worktree. Confirm it is the intended demo run before accepting anything.
+
+```powershell
+$run = Get-ChildItem -Path .\runs\*\result.json -File | Sort-Object LastWriteTime -Descending |
+    ForEach-Object { Get-Content -Raw -LiteralPath $_.FullName | ConvertFrom-Json } |
+    Where-Object { $_.mode -eq 'develop' -and $_.project -eq 'demo' -and $_.worktree } |
+    Select-Object -First 1
+if (-not $run) { throw 'No demo worktree found.' }
+& $git -C $run.worktree status --short --untracked-files=all
+& $git -C $run.worktree diff HEAD --
+```
+
+Inspect any untracked files separately. Once you accept the implementation and confirm the target branch is ready, commit the intended file in the worktree and apply that commit yourself.
+
+```powershell
+& $git -C $run.worktree add -- src/queue_demo.py
+& $git -C $run.worktree commit -m 'Implement demo normalize'
+if ($LASTEXITCODE -ne 0) { throw 'Worktree commit failed.' }
+& $git -C $env:AGENTBRIDGE_DEMO status --short --branch
+& $git -C $env:AGENTBRIDGE_DEMO cherry-pick $run.branch
+```
+
+## Isolation and run history
+
+- Git worktrees isolate Git changes. Antigravity uses plan mode for DISCUSS and `accept-edits` for DEVELOP, with its terminal sandbox in both modes. Its installed help does not establish filesystem confinement or enforce the source allowlist. Use disposable targets with no sensitive data. Codex uses its read-only shell sandbox. Scope checks apply to the context supplied by the bridge.
+- AgentBridge rejects unsupported links and reparse points in inspected trees, checks Git state around agent and verification calls, and declines approval on unexpected changes. These checks observe the state at those checkpoints. Verification commands run with the current account’s filesystem permissions.
+- A local lock prevents simultaneous AgentBridge development sessions against the same Git common directory. A hard kill can leave a lock directory at `agentbridge-develop.lock` in that Git directory. Confirm the earlier process has stopped before manually removing the stale lock. Ctrl+C attempts Windows process-tree cancellation. Branches and worktrees are preserved after both success and failure.
+- AgentBridge initiates no merge, push, reset, retry, model escalation, or paid API fallback. Invocation allowances count launches from AgentBridge. Provider quotas, billing, and CLI-internal transport behavior are separate.
+- The Git-ignored `runs\` directory contains assignments, configuration, Git baselines, inventories, diffs, verification output, reviews, events, usage, and outcomes. Per-field usage is unknown if any corresponding invocation omits it. Logs filter recognized credentials. Scoped diff artifacts exclude unauthorized paths and may contain redactions. Inspect the preserved worktree for the exact changes. The CLIs may maintain separate local history, and Antigravity’s process arguments can be visible to local process inspection.
+
+| Exit code | Outcome |
 | --- | --- |
 | 0 | Approved or dry run completed |
-| 1 | Agent or review error |
-| 2 | Command-line, configuration, or local setup error |
+| 1 | Agent, review, Git, or verification error |
+| 2 | Command-line or local setup error |
 | 3 | Blocked verdict |
-| 4 | Revision required and invocation allowance exhausted |
+| 4 | Revision required after the authorized calls, or audit findings requiring changes |
 | 130 | Cancelled |
-
-## Run history
-
-Each authorized run or dry run writes a unique directory under the Git-ignored `runs\` folder. It contains the assignment, effective configuration, per-invocation responses with session IDs and timings, validated reviews, UTC-stamped events, and the final outcome. Missing tokens are stored as `null` and displayed as unknown when no counts are available. Aggregates for a provider field are unknown if any invocation of that provider omitted the field.
-
-The bridge filters recognized credentials from saved and displayed output and omits raw CLI diagnostics. Use assignments that are safe to pass to both providers. Antigravity receives its prompt as a process argument, which can be visible to local process inspection. The CLIs may maintain their own history outside `runs\`.
 
 ## Test
 
@@ -56,4 +112,4 @@ The bridge filters recognized credentials from saved and displayed output and om
 py -3.12 -m unittest -v
 ```
 
-Tests mock subprocesses and make no AI calls. The original proof of concept remains in `bridge.ps1`.
+Tests use mocked agents, local verification commands, and temporary Git repositories. They make no live AI calls.

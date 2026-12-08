@@ -1,0 +1,23 @@
+{
+  "demo": {
+    "repository": "%AGENTBRIDGE_DEMO%",
+    "working_directories": ["."],
+    "allowed_paths": ["src/queue_demo.py"],
+    "verification": [
+      {
+        "cwd": ".",
+        "argv": [
+          "%AGENTBRIDGE_PYTHON%",
+          "-B",
+          "-c",
+          "from src.queue_demo import normalize; assert normalize('  SAMPLE  ') == 'sample'"
+        ],
+        "timeout_seconds": 30
+      }
+    ],
+    "instructions": "Keep the normalize(value) API intact. Use only the Python standard library.",
+    "antigravity_model": "gemini-4-hydrogen-medium",
+    "codex_model": "gpt-6.2-sol",
+    "codex_reasoning_effort": "medium"
+  }
+}
