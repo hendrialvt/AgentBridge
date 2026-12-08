@@ -1,10 +1,11 @@
 {
   "name": "agentbridge-control-center",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=22.12" },
   "scripts": {
+    "test": "node --experimental-strip-types --test tests/conversation.test.mjs",
     "typecheck": "tsc --noEmit",
     "build": "vite build"
   },

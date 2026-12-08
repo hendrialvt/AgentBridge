@@ -1,0 +1,11 @@
+{
+  "type": "object", "additionalProperties": false,
+  "required": ["verdict", "summary", "criteria_met", "blockers", "recommendations"],
+  "properties": {
+    "verdict": {"type": "string", "enum": ["COMPLETE", "BLOCKED"]},
+    "summary": {"type": "string"},
+    "criteria_met": {"type": "array", "items": {"type": "string"}},
+    "blockers": {"type": "array", "items": {"type": "string"}},
+    "recommendations": {"type": "array", "items": {"type": "string"}}
+  }
+}

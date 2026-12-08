@@ -1,0 +1,12 @@
+{
+  "max_tasks": 3,
+  "max_invocations": 12,
+  "max_cycles": 2,
+  "implementation_models": ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"],
+  "reviewer_efforts": ["low", "medium"],
+  "manager_model": "gpt-6.2-sol",
+  "manager_effort": "medium",
+  "minimum_profile": "STANDARD",
+  "checkpoints": true,
+  "disposable_confirmed": true
+}

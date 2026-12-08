@@ -1,0 +1,14 @@
+{
+  "autonomous-demo": {
+    "repository": "%AGENTBRIDGE_AUTONOMOUS_DEMO%",
+    "working_directories": ["."],
+    "allowed_paths": ["queue_demo.py", "test_queue_demo.py"],
+    "verification": [
+      {"cwd": ".", "argv": ["%AGENTBRIDGE_PYTHON%", "-B", "-m", "unittest"], "timeout_seconds": 30}
+    ],
+    "instructions": "Preserve the normalize(value) API and use the Python standard library.",
+    "antigravity_model": "gemini-4-hydrogen-medium",
+    "codex_model": "gpt-6.2-sol",
+    "codex_reasoning_effort": "medium"
+  }
+}

@@ -255,10 +255,11 @@ class AntigravityAdapter:
 
 
 class CodexAdapter:
-    def __init__(self, config, root, *, schema=None):
+    def __init__(self, config, root, *, schema=None, no_tools=False):
         self.config = config
         self.root = root
         self.schema = schema if schema is not None else root / "review.schema.json"
+        self.no_tools = no_tools
 
     def run(self, prompt):
         command = [
@@ -269,6 +270,9 @@ class CodexAdapter:
             "-c", 'forced_login_method="chatgpt"',
             "-c", f'model_reasoning_effort="{self.config.codex_reasoning_effort}"',
             "--disable", "hooks", "--disable", "plugins", "--disable", "multi_agent",
-            "--output-schema", str(self.schema), "-",
         ]
+        if self.no_tools:
+            command += ["--disable", "shell_tool", "--disable", "unified_exec", "--disable", "standalone_web_search",
+                        "-c", "mcp_servers={}", "-c", 'web_search="disabled"']
+        command += ["--output-schema", str(self.schema), "-"]
         return invoke(command, self.root, self.config.timeout_seconds, parse_codex, prompt.encode("utf-8"))

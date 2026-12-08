@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { Activity, ArrowLeft, ArrowRight, Check, CircleStop, Clock3, Code2, Copy, Cpu, GitFork, ListChecks, Search, Sparkles, Terminal } from 'lucide-react'
-import { agents, api, count, counters, displayTime, human, isActive, useLoad,
-  type Counts, type Detail, type Overview, type RecordedEvent, type Run, type Usage, type UsageRow } from './api'
+import { agents, api, count, counters, displayTime, human, isActive, outcomeLabel, useLoad,
+  type Counts, type Detail, type Message, type Overview, type RecordedEvent, type Run, type Usage, type UsageRow } from './api'
+import { acceptEvent, safeInline, splitDiff } from './conversation'
 import { Badge, Blank, Button, ErrorText, NewAssignment, PageTop, Panel, RunTable, TokenList } from './ui'
 
 export function OverviewPage({ open, openLive, workspace, history }: {
@@ -51,8 +52,14 @@ export function HistoryPage({ open }: { open: (id: string) => void }) {
   const { data, error } = useLoad<Run[]>('/runs')
   const [search, setSearch] = useState('')
   const [mode, setMode] = useState('')
+  const [project, setProject] = useState('')
+  const [outcome, setOutcome] = useState('')
+  const [model, setModel] = useState('')
   const runs = (data || []).filter(run => (!mode || run.mode === mode) &&
+    (!project || run.project === project) && (!outcome || run.result.outcome === outcome) &&
+    (!model || [run.config.antigravity_model, run.config.codex_model, ...(run.models || [])].includes(model)) &&
     [run.assignment, run.project, run.result.outcome, run.id].some(value => value?.toLowerCase().includes(search.toLowerCase())))
+  const options = (items: (string | null | undefined)[]) => [...new Set(items.filter((item): item is string => Boolean(item)))].sort()
   return <>
     <PageTop title="History" text="Inspect recorded assignments, agent responses, verification, and changes." />
     <ErrorText>{error}</ErrorText>
@@ -61,8 +68,18 @@ export function HistoryPage({ open }: { open: (id: string) => void }) {
         <label><Search size={16} /><input aria-label="Search runs" placeholder="Search assignments or projects" value={search}
           onChange={e => setSearch(e.target.value)} /></label>
         <select aria-label="Filter by mode" value={mode} onChange={e => setMode(e.target.value)}>
-          <option value="">All modes</option><option value="discuss">DISCUSS</option><option value="develop">DEVELOP</option><option value="audit">AUDIT</option>
+          <option value="">All modes</option><option value="discuss">DISCUSS</option><option value="develop">DEVELOP</option>
+          <option value="audit">AUDIT</option><option value="autonomous">AUTONOMOUS</option>
         </select>
+        <select aria-label="Filter by project" value={project} onChange={e => setProject(e.target.value)}>
+          <option value="">All projects</option>{options((data || []).map(run => run.project)).map(value => <option key={value}>{value}</option>)}</select>
+        <select aria-label="Filter by outcome" value={outcome} onChange={e => setOutcome(e.target.value)}>
+          <option value="">All outcomes</option>{options((data || []).map(run => run.result.outcome)).map(value =>
+            <option key={value} value={value}>{human(value)}</option>)}</select>
+        <select aria-label="Filter by model" value={model} onChange={e => setModel(e.target.value)}>
+          <option value="">All models</option>{options((data || []).flatMap(run => [
+            run.config.antigravity_model, run.config.codex_model, ...(run.models || []),
+          ])).map(value => <option key={value}>{value}</option>)}</select>
       </div>
       <RunTable runs={runs} open={open} />
     </Panel>
@@ -74,6 +91,9 @@ const labels: Record<string, string> = {
   agent_started: 'Agent started', agent_finished: 'Agent finished', verification_started: 'Verification started',
   verification_finished: 'Verification finished', review_validated: 'Review schema validated',
   review_rejected: 'Review rejected', run_finished: 'Run finished',
+  plan_validated: 'Plan validated', task_state: 'Task state updated', assessment_validated: 'Assessment schema validated',
+  session_resumed: 'Session resumed by owner',
+  worker_interrupted: 'Worker interrupted',
 }
 
 function Timeline({ events }: { events: RecordedEvent[] }) {
@@ -105,16 +125,24 @@ type Change = { path: string; kinds: string[]; allowed: boolean }
 
 function Artifact({ id, name }: { id: string; name: string }) {
   const { data, error } = useLoad<unknown>('/runs/' + id + '/artifacts/' + name)
+  const [diffView, setDiffView] = useState<'unified' | 'split'>('unified')
   if (error) return <ErrorText>{error}</ErrorText>
   if (data === undefined) return <Blank>Loading artifact…</Blank>
   if (name.endsWith('.patch')) {
     const diff = data as { text: string; truncated: boolean }
     return <div>
-      {diff.truncated && <p className="warning-text">Preview truncated. The full diff remains in the run folder.</p>}
-      {diff.text ? <pre className="diff-view">{diff.text.split('\n').map((line, i) =>
+      <div className="diff-toolbar"><span>Recorded, scoped diff. Private content may be redacted.{diff.truncated && ' Preview truncated.'}</span>
+        <div className="tabs"><button type="button" aria-pressed={diffView === 'unified'} onClick={() => setDiffView('unified')}>Unified</button>
+          <button type="button" aria-pressed={diffView === 'split'} onClick={() => setDiffView('split')}>Side by side</button></div></div>
+      {diff.text && diffView === 'split' && <div className="split-diff">{splitDiff(diff.text).map((row, i) =>
+        row.header ? <div className="diff-hunk split-header mono" key={i}>{row.header}</div>
+        : <div className="split-row" key={i}><code className={row.changed && row.old ? 'diff-remove' : ''}>
+          <span>{row.old?.number}</span>{row.old?.text}</code><code className={row.changed && row.next ? 'diff-add' : ''}>
+          <span>{row.next?.number}</span>{row.next?.text}</code></div>)}</div>}
+      {diff.text && diffView === 'unified' && <pre className="diff-view">{diff.text.split('\n').map((line, i) =>
         <span key={i} className={line.startsWith('+') && !line.startsWith('+++') ? 'diff-add'
           : line.startsWith('-') && !line.startsWith('---') ? 'diff-remove' : line.startsWith('@@') ? 'diff-hunk' : ''}>{line || ' '}{'\n'}</span>)}</pre>
-        : <Blank>No changes in this snapshot.</Blank>}
+        }{!diff.text && <Blank>No changes in this snapshot.</Blank>}
     </div>
   }
   if (name.startsWith('changes-')) {
@@ -125,11 +153,12 @@ function Artifact({ id, name }: { id: string; name: string }) {
   }
   if (name.startsWith('review-')) {
     const review = data as Review
-    return <div className="artifact-body stack"><div><Badge state={review.verdict} /><p className="agent-copy">{review.summary}</p></div>
-      {review.findings.map((finding, i) => <article className="finding" key={i}>
-        <div><strong>{finding.severity}</strong><Badge state={finding.blocking ? 'blocked' : 'non-blocking'} /></div>
-        <p>{finding.description}</p><p className="muted">Recommended correction · {finding.recommended_correction}</p>
-      </article>)}
+    return <div className="artifact-body stack"><div><Badge state={review.verdict} /><p className="agent-copy">{review.summary}</p>
+      <p className="muted">Cycle {name.match(/([12])\.json$/)?.[1] || '—'} · {name}</p></div>
+      {review.findings.map((finding, i) => <details className="finding" key={i}>
+        <summary><strong>{finding.severity}</strong> · {finding.description}<Badge state={finding.blocking ? 'blocked' : 'non-blocking'} /></summary>
+        <p className="muted">Recommended correction · {finding.recommended_correction}</p>
+      </details>)}
       {!review.findings.length && <p className="muted">No findings recorded.</p>}</div>
   }
   if (name.startsWith('verification-')) {
@@ -174,27 +203,121 @@ function AcceptanceCommands({ acceptance }: { acceptance?: Detail['acceptance'] 
   </Panel>
 }
 
-export function RunPage({ id, live, back }: { id: string; live: boolean; back: () => void }) {
+const participants = { owner: 'Owner', manager: 'Manager', antigravity: 'Antigravity', codex: 'Codex', controller: 'Controller' }
+
+function SafeMessage({ text }: { text: string }) {
+  return <div className="agent-copy">{text.split(/\r?\n/).map((line, i) => <div key={i}>{
+    line ? safeInline(line).map((part, j) => part.kind === 'code' ? <code key={j}>{part.value}</code>
+      : part.kind === 'strong' ? <strong key={j}>{part.value}</strong> : <span key={j}>{part.value}</span>) : <br />}
+  </div>)}</div>
+}
+
+function Conversation({ messages, running }: { messages: Message[]; running?: RecordedEvent }) {
+  return <Panel title="Conversation" action={<Clock3 size={16} />}>
+    {messages.length === 0 && !running && <Blank>No conversation recorded yet.</Blank>}
+    <ol className="conversation-list">{messages.map(message => {
+      const controller = message.participant === 'controller'
+      const label = labels[message.event || ''] || human(message.event)
+      const note = [message.task, message.status, message.outcome && human(message.outcome),
+        message.cycle ? 'Cycle ' + message.cycle : null, message.duration_seconds != null ? message.duration_seconds + ' s' : null]
+        .filter(Boolean).join(' · ')
+      return <li key={message.id} className={'conversation-item participant-' + message.participant}>
+        <header><strong>{participants[message.participant]}</strong>{message.model && <code>{message.model}</code>}
+          {message.role && message.role !== 'manager' && <span>{message.role}</span>}<time>{displayTime(message.time)}</time></header>
+        {controller && <p>{label}</p>}{note && <p className="muted">{note}</p>}
+        {message.text && <SafeMessage text={message.text} />}
+        {message.error && <p className="warning-text">{message.error.message}</p>}
+        {message.usage && <details><summary>Recorded tokens</summary><TokenList usage={message.usage} /></details>}
+      </li>
+    })}
+    {running && <li className="conversation-item participant-controller"><strong>{running.role === 'manager' ? 'Manager'
+      : running.agent ? agents[running.agent] : 'Controller'}</strong><p className="muted">Running{running.task ? ' · ' + running.task : ''}…</p></li>}
+    </ol>
+  </Panel>
+}
+
+function SessionPlan({ detail }: { detail: Detail }) {
+  const session = detail.session
+  if (!session) return <Panel title="Session plan"><Blank>Waiting for the session to initialize.</Blank></Panel>
+  return <div className="stack">
+    <Panel title="Objective and plan" action={<Badge state={session.outcome ? outcomeLabel('autonomous', session.outcome) : 'running'} />}>
+      <div className="panel-body stack">
+        <SafeMessage text={session.objective} />
+        <ul className="criteria-list">{Object.entries(session.criteria).map(([id, item]) => <li key={id}><code>{id}</code> {item}</li>)}</ul>
+        <p className="muted">{session.plan ? 'Manager plan · ' + session.plan.summary : 'No AI-generated plan has been recorded.'}</p>
+        <p>{Object.values(session.tasks).filter(task => task.status === 'completed').length} completed ·
+          {' '}{Object.values(session.tasks).filter(task => task.status === 'pending').length} pending ·
+          {' '}{session.calls.length} calls used · {session.remaining_invocations} remaining</p>
+        {detail.result.outcome === 'objective_completed' && <Badge state="awaiting owner acceptance" />}
+        {(detail.result.worktree || detail.project_details?.worktree) && <p className="mono">
+          {detail.result.worktree || detail.project_details?.worktree}<br />{detail.result.branch || detail.project_details?.branch}
+        </p>}
+      </div>
+    </Panel>
+    <div className="overview-grid">{(['antigravity', 'codex'] as const).map(provider => {
+      const calls = session.calls.filter(call => call.provider === provider)
+      const usage = Object.fromEntries(Object.keys(counters).map(key => {
+        const field = key as keyof Counts
+        const known = calls.map(call => call.usage?.[field])
+        return [key, known.length && known.every(value => value != null) ? known.reduce<number>((sum, value) => sum + (value ?? 0), 0) : null]
+      }))
+      return <Panel key={provider} title={agents[provider] + ' usage'} action={<span className="panel-note">{calls.length} calls</span>}>
+        <TokenList usage={usage} />
+      </Panel>
+    })}</div>
+    {session.plan?.tasks.map(task => {
+      const executed = session.tasks[task.id]
+      return <Panel key={task.id} title={task.id + ' · ' + task.title} action={<Badge state={executed?.status} />}>
+        <div className="panel-body stack"><SafeMessage text={task.description} />
+          <p className="muted">Depends on {task.dependencies.join(', ') || 'none'} · Criteria {task.criteria.join(', ')}</p>
+          <p>Manager recommendation · {task.model} · {task.effort} · {task.profile}</p>
+          <p>Enforced review · {task.effective_profile}</p>
+          {executed?.reason && <p className="warning-text">{human(executed.reason)}</p>}
+          {executed?.checkpoint && <p className="mono">Checkpoint {executed.checkpoint}</p>}
+        </div>
+      </Panel>
+    })}
+    {session.assessment && <Panel title="Manager final assessment"><div className="panel-body stack">
+      <Badge state={session.assessment.verdict} /><SafeMessage text={session.assessment.summary} />
+      {session.assessment.blockers.map(item => <p className="warning-text" key={item}>{item}</p>)}
+      {session.assessment.recommendations.map(item => <p className="muted" key={item}>Recommendation · {item}</p>)}
+    </div></Panel>}
+  </div>
+}
+
+export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; back: () => void; reuse: (detail: Detail) => void }) {
   const [detail, setDetail] = useState<Detail>()
   const [error, setError] = useState('')
-  const [tab, setTab] = useState('summary')
+  const [tab, setTab] = useState('conversation')
   const [cancelling, setCancelling] = useState(false)
+  const [clock, setClock] = useState(Date.now())
+  useEffect(() => {
+    if (!isActive(detail?.state)) return
+    const timer = window.setInterval(() => setClock(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [detail?.state?.status])
   useEffect(() => {
     let alive = true
     let feed: EventSource | undefined
-    setDetail(undefined); setTab('summary'); setError('')
+    setDetail(undefined); setTab('conversation'); setError('')
+    let cursor = 0
+    let requested = 0, applied = 0
     const path = '/runs/' + id
     const refresh = async () => {
+      const sequence = ++requested
       try {
         const value = await api<Detail>(path)
-        if (alive) setDetail(value)
+        if (alive && sequence >= applied) { applied = sequence; setDetail(value); setError('') }
         return value
-      } catch (reason) { if (alive) setError((reason as Error).message) }
+      } catch (reason) { if (alive && sequence >= applied) setError((reason as Error).message) }
     }
     void refresh().then(value => {
       if (!alive || !value || (!live && !isActive(value.state)) || (value.state && !isActive(value.state)) || (!value.state && value.result.outcome)) return
       feed = new EventSource('/api' + path + '/events')
-      feed.addEventListener('record', () => void refresh())
+      feed.addEventListener('record', (event: MessageEvent) => {
+        const next = acceptEvent(cursor, event.lastEventId)
+        if (next > cursor) { cursor = next; void refresh() }
+      })
       feed.addEventListener('done', () => { feed?.close(); void refresh() })
       feed.onerror = () => { void refresh() }
     })
@@ -205,10 +328,12 @@ export function RunPage({ id, live, back }: { id: string; live: boolean; back: (
   const active = isActive(detail.state)
   const last = [...detail.events].reverse().find(event => event.agent)
   const files = (prefix: string) => detail.artifacts.filter(name => name.startsWith(prefix))
-  const agentRecords = detail.artifacts.filter(name => /^0[1-4]-(antigravity|codex)\.json$/.test(name))
+  const agentRecords = detail.artifacts.filter(name => /^\d{2}-(antigravity|codex)\.json$/.test(name))
   const usage = detail.result.usage
-  const outcome = detail.result.outcome || detail.state?.status || 'unfinished'
-  const elapsed = detail.started && detail.ended ? Math.max(0, Math.round((Date.parse(detail.ended) - Date.parse(detail.started)) / 1000)) : null
+  const outcome = outcomeLabel(detail.mode, detail.result.outcome || detail.state?.status)
+  const running = active && last?.event === 'agent_started' ? last : undefined
+  const elapsed = detail.started && (active || detail.ended)
+    ? Math.max(0, Math.round(((active ? clock : Date.parse(detail.ended!)) - Date.parse(detail.started)) / 1000)) : null
   const cancel = async () => {
     setCancelling(true)
     try {
@@ -223,25 +348,42 @@ export function RunPage({ id, live, back }: { id: string; live: boolean; back: (
       action={active ? <Button tone="danger" disabled={cancelling || detail.state?.status === 'cancelling'} onClick={() => void cancel()}>
         <CircleStop size={16} /> {detail.state?.status === 'cancelling' ? 'Cancelling' : 'Cancel execution'}</Button> : <Badge state={outcome} />} />
     <ErrorText>{error || detail.result.error?.message || detail.state?.message}</ErrorText>
+    <div className="run-actions">
+      {detail.assignment && <Button onClick={() => reuse(detail)}>Reuse assignment</Button>}
+      {detail.session?.checkpoint && ['cancelled', 'interrupted'].includes(detail.state?.status || '') &&
+        <Button onClick={() => {
+          if (window.confirm('Authorize remaining work under the original policy? Prior invocations still count.'))
+            void api<Detail['state']>('/runs/' + id + '/resume', 'POST', { authorized: true })
+              .then(state => setDetail(old => old ? { ...old, state } : old))
+              .then(() => { window.location.hash = 'live/' + id; window.location.reload() })
+              .catch(reason => setError(reason.message))
+        }}>Resume authorized session</Button>}
+    </div>
     <div className="run-stats">
       <div><span>Mode and project</span><strong>{detail.mode.toUpperCase()}</strong><small>{detail.project || 'AgentBridge'}</small></div>
-      <div><span>{active ? 'Latest agent' : 'Review cycles'}</span><strong>{active && last?.agent ? agents[last.agent] : detail.cycles ?? '—'}</strong>
-        <small>{active ? 'Cycle ' + (last?.cycle ?? '—') : detail.config.review_profile || 'Profile not recorded'}</small></div>
+      <div><span>{active ? 'Current agent' : detail.session ? 'Recorded tasks' : 'Review cycles'}</span>
+        <strong>{running?.role === 'manager' ? 'Manager' : running?.agent ? agents[running.agent]
+          : detail.session ? Object.keys(detail.session.tasks).length : detail.cycles ?? '—'}</strong>
+        <small>{active ? [last?.task, last?.cycle && 'Cycle ' + last.cycle].filter(Boolean).join(' · ') || 'Waiting'
+          : detail.config.review_profile || 'Profile not recorded'}</small></div>
       <div><span>Invocation allowance</span><strong>{detail.result.remaining_invocations
         ?? [...detail.events].reverse().find(event => event.remaining_invocations !== undefined)?.remaining_invocations
         ?? detail.config.invocation_limit ?? '—'}</strong><small>calls remaining</small></div>
       <div><span>Final verdict</span><strong>{human(detail.result.final_verdict)}</strong><small>{elapsed == null ? 'Duration unavailable' : elapsed + ' s elapsed'}</small></div>
     </div>
     <div className="tabs" aria-label="Run sections">
-      {['summary', 'timeline', 'agents', 'verification', 'findings', 'changes', 'acceptance'].map(name =>
+      {['conversation', ...(detail.mode === 'autonomous' ? ['plan'] : []), 'summary', 'timeline', 'agents', 'verification', 'findings', 'changes', 'acceptance'].map(name =>
         <button key={name} type="button" aria-pressed={tab === name} onClick={() => setTab(name)}>{name}</button>)}
     </div>
+    {tab === 'conversation' && <Conversation messages={detail.conversation || []} running={running} />}
+    {tab === 'plan' && <SessionPlan detail={detail} />}
     {tab === 'summary' && <div className="stack">
       <Panel title="Execution context"><dl className="metadata">
         <div><dt>Started</dt><dd>{displayTime(detail.started)}</dd></div>
         <div><dt>Models</dt><dd>{[detail.config.antigravity_model, detail.config.codex_model].filter(Boolean).join(' · ') || '—'}</dd></div>
         <div><dt>Starting commit</dt><dd><code>{detail.result.starting_commit || detail.project_details?.starting_commit || '—'}</code></dd></div>
         <div><dt>Worktree</dt><dd><code>{detail.result.worktree || detail.project_details?.worktree || '—'}</code></dd></div>
+        <div><dt>Branch</dt><dd><code>{detail.result.branch || detail.project_details?.branch || '—'}</code></dd></div>
       </dl></Panel>
       {usage && <div className="overview-grid"><Panel title="Antigravity tokens"><TokenList usage={usage.antigravity} /></Panel>
         <Panel title="Codex tokens"><TokenList usage={usage.codex} /></Panel></div>}
@@ -276,9 +418,13 @@ export function UsagePage() {
       </div></Panel>
     </div>
     <Panel title="Recorded tokens" action={<span className="panel-note">Days use UTC</span>}>
-      <div className="tabs within" aria-label="Group usage">{(['provider', 'model', 'project', 'day'] as const).map(item =>
+      <div className="tabs within" aria-label="Group usage">{(['provider', 'role', 'model', 'project', 'day'] as const).map(item =>
         <button key={item} type="button" aria-pressed={group === item} onClick={() => setGroup(item)}>{item}</button>)}</div>
       <UsageTable rows={rows} />
+      {group === 'day' && rows.length > 0 && <div className="daily-bars panel-body">
+        {rows.map(row => <div key={row.label + row.provider}><span>{row.label} · {agents[row.provider]}</span>
+          <progress aria-label={row.label + ' ' + row.provider + ' calls'} max={Math.max(...rows.map(item => item.invocations), 1)}
+            value={row.invocations} /><small>{row.invocations} calls</small></div>)}</div>}
       <p className="table-note"><GitFork size={14} /> Unknown indicates incomplete provider telemetry. Cached input and reasoning are shown separately and are never added to reported totals.</p>
     </Panel>
   </>

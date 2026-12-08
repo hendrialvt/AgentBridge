@@ -10,29 +10,19 @@ from uuid import uuid4
 
 from agentbridge import AGENTS, History, resolve_config
 from bridge_adapters import TOKEN_FIELDS
+from bridge_autonomous import ProjectMemory, prepare_autonomous
 from bridge_lock import replace_local_file
-from bridge_projects import Git, Project, find_git, relative_path, safe_path
+from bridge_projects import Git, Project, find_git, relative_path, safe_path, validate_verifiers
 
 
 RUN_ID = re.compile(r"\d{8}T\d{6}Z-[a-f0-9]{32}")
 LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 ARTIFACT = re.compile(
-    r"(?:assignment|config|result|project|acceptance|review-[12]|verification-[12]|"
-    r"0[1-4]-(?:antigravity|codex)|changes-[12]-[a-z0-9-]+)\.json|"
-    r"(?:staged-)?diff-[12]-[a-z0-9-]+\.patch|events\.jsonl"
+    r"(?:assignment|config|result|project|acceptance|session|"
+    r"(?:review|verification)-(?:[a-z][a-z0-9-]{0,23}-[12]|[12]|objective)|"
+    r"(?:0[1-9]|1[0-9]|2[0-6])-(?:antigravity|codex)|changes-[a-z0-9-]{1,70})\.json|"
+    r"(?:staged-)?diff-[a-z0-9-]{1,70}\.patch|events\.jsonl"
 )
-SHELLS = {
-    "cmd", "powershell", "pwsh", "bash", "sh", "zsh", "fish", "wscript", "cscript",
-    "mshta", "rundll32", "regsvr32", "wsl", "env", "busybox", "script", "ssh", "schtasks", "git",
-}
-INLINE_FLAGS = {
-    "python": r"^-[bBdEiIOPqRsSuvWxX]*c",
-    "py": r"^-[bBdEiIOPqRsSuvWxX]*c",
-    "node": r"^-[ep]",
-    "perl": r"^-[eE]",
-    "ruby": r"^-e",
-    "php": r"^-r",
-}
 
 
 def read_json(path, default=None):
@@ -100,14 +90,7 @@ class Projects:
             raise ValueError("Remove credentials from the project configuration.")
         project = Project.from_dict(name, data, mode)
         resolve_config(self.settings()["engine"] if engine is None else engine, Namespace(), project)
-        for verification in project.verification:
-            executable = Path(verification.argv[0]).stem.lower()
-            arguments = verification.argv[1:]
-            eval_flags = ("--eval", "--command", "--encodedcommand", "--exec")
-            inline = any(flag.lower().split("=", 1)[0] in eval_flags for flag in arguments)
-            short = next((pattern for name, pattern in INLINE_FLAGS.items() if executable.startswith(name)), None)
-            if executable in SHELLS or inline or (short and any(re.match(short, flag) for flag in arguments)):
-                raise ValueError("Use a native verifier or a local test module. Shells and inline evaluation are disabled.")
+        validate_verifiers(project.verification)
         if probe:
             git = Git(find_git())
             git.verify_root(project.repository)
@@ -121,6 +104,12 @@ class Projects:
             entries[name] = data
             write_json(self.root / "projects.local.json", entries)
         return data
+
+    def memory(self, name):
+        item = self.list().get(name)
+        if not isinstance(item, dict):
+            raise KeyError(name)
+        return ProjectMemory(self.root, self.validate(name, item, "audit", probe=False))
 
     def prepare(self, submission):
         if History.redact(submission["assignment"]) != submission["assignment"]:
@@ -140,6 +129,9 @@ class Projects:
             "antigravity_model", "codex_model", "codex_reasoning_effort", "max_review_cycles",
         )})
         config = resolve_config(settings["engine"], options, project)
+        if mode == "autonomous":
+            prepare_autonomous(self.root, project, submission["assignment"], submission.get("criteria"),
+                               submission.get("policy"))
         if not submission["dry_run"]:
             executables = [config.codex_executable]
             if mode != "audit":
@@ -217,12 +209,14 @@ class RunHistory:
         project = self.optional(folder, "project.json", {})
         assignment = self.optional(folder, "assignment.json", {})
         events = self.optional(folder, "events.jsonl", [])
+        session = self.optional(folder, "session.json", None)
         return {
             "id": folder.name, "config": config, "result": result, "project": project.get("name"),
             "mode": config.get("mode", "discuss"), "assignment": assignment.get("assignment", ""),
             "started": next((event["time"] for event in events if event.get("event") == "run_started"), None),
             "ended": next((event["time"] for event in reversed(events) if event.get("event") == "run_finished"), None),
             "cycles": max((event.get("cycle", 0) for event in events), default=0),
+            "models": sorted({call["model"] for call in session["calls"]}) if session else [],
         }
 
     def recent(self):
@@ -231,25 +225,58 @@ class RunHistory:
     def details(self, run_id):
         folder = self.locate(run_id)
         artifacts = sorted(path.name for path in folder.iterdir() if ARTIFACT.fullmatch(path.name))
-        return self.summary(folder) | {
-            "artifacts": artifacts, "events": self.optional(folder, "events.jsonl", []),
+        summary = self.summary(folder)
+        events = self.optional(folder, "events.jsonl", [])
+        return summary | {
+            "artifacts": artifacts, "events": events, "conversation": self.conversation(folder, summary, events),
+            "session": self.optional(folder, "session.json", None),
             "project_details": self.optional(folder, "project.json", {}),
             "acceptance": self.optional(folder, "acceptance.json", {}),
         }
 
+    def conversation(self, folder, summary, events):
+        records = []
+        if summary["assignment"]:
+            records.append({"id": "owner", "participant": "owner", "text": summary["assignment"],
+                            "time": summary["started"] or (events[0].get("time") if events else None)})
+        pending = {}
+        ordinal = 0
+        for index, event in enumerate(events):
+            kind, provider = event.get("event"), event.get("agent")
+            if kind == "agent_started" and provider in AGENTS:
+                ordinal += 1
+                pending[provider] = (event.get("ordinal", ordinal), event)
+            elif kind == "agent_finished" and provider in AGENTS:
+                number, started = pending.pop(provider, (event.get("ordinal", ordinal), {}))
+                artifact = self.optional(folder, f"{number:02d}-{provider}.json", {})
+                records.append({
+                    "id": f"agent-{number}", "participant": "manager" if event.get("role") == "manager" else provider,
+                    "time": event.get("time"), "role": event.get("role"), "task": event.get("task"),
+                    "cycle": event.get("cycle"), "model": event.get("model") or summary["config"].get(f"{provider}_model"),
+                    "text": artifact.get("text"), "error": event.get("error"), "duration_seconds": event.get("duration_seconds"),
+                    "usage": artifact.get("usage", event.get("usage")),
+                })
+            elif kind not in ("agent_started", "agent_finished"):
+                records.append({"id": f"event-{index}", "participant": "controller", **event})
+        return records
+
     def usage(self):
-        grouping = {key: {} for key in ("provider", "model", "project", "day")}
+        grouping = {key: {} for key in ("provider", "role", "model", "project", "day")}
         for folder in self.directories():
             summary = self.summary(folder)
             events = self.optional(folder, "events.jsonl", [])
-            calls = [event for event in events if event.get("event") == "agent_started" and event.get("agent") in AGENTS]
+            session = self.optional(folder, "session.json", None)
+            calls = [{**call, "agent": call["provider"]} for call in session["calls"]] if session else [
+                event for event in events if event.get("event") == "agent_started" and event.get("agent") in AGENTS]
             for index, call in enumerate(calls, 1):
                 provider = call["agent"]
-                response = self.optional(folder, f"{index:02d}-{provider}.json", {})
-                counts = response.get("usage", {})
+                response = self.optional(folder, f"{call.get('ordinal', index):02d}-{provider}.json", {})
+                counts = response.get("usage", call.get("usage", {}))
                 labels = {
                     "provider": provider,
-                    "model": (summary["config"].get(f"{provider}_model") or "Unknown model"),
+                    "role": call.get("role") or ("engineer" if provider == "antigravity" and summary["mode"] == "develop"
+                                                  else "proposer" if provider == "antigravity" else "reviewer"),
+                    "model": (call.get("model") or summary["config"].get(f"{provider}_model") or "Unknown model"),
                     "project": summary["project"] or "No project",
                     "day": (call.get("time") or summary["id"])[:10],
                 }

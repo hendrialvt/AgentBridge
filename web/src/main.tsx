@@ -2,7 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Activity, ArrowRight, ChevronRight, CircleDot, FolderGit2, GitBranch, History, LayoutDashboard,
   LockKeyhole, LogOut, Settings, SquareTerminal, TrendingUp } from 'lucide-react'
-import { api, isActive, useLoad, type Overview } from './api'
+import { api, isActive, useLoad, type Detail, type Overview } from './api'
 import { ProjectsPage, SettingsPage, Workspace } from './forms'
 import { HistoryPage, OverviewPage, RunPage, UsagePage } from './runs'
 import { Blank, Button, ErrorText, Field, NewAssignment, PageTop, Panel } from './ui'
@@ -54,12 +54,15 @@ function readRoute() {
 
 function Dashboard({ signedOut }: { signedOut: () => void }) {
   const [route, setRoute] = useState(readRoute)
+  const [draft, setDraft] = useState<Detail>()
   useEffect(() => {
     const update = () => setRoute(readRoute())
     window.addEventListener('hashchange', update)
     return () => window.removeEventListener('hashchange', update)
   }, [])
   const go = (page: Page, id?: string) => { window.location.hash = page + (id ? '/' + id : '') }
+  const reuse = (detail: Detail) => { setDraft(detail); go('workspace') }
+  const workspace = () => { setDraft(undefined); go('workspace') }
   const end = async () => {
     try { await api('/logout', 'POST') }
     finally { signedOut() }
@@ -68,15 +71,15 @@ function Dashboard({ signedOut }: { signedOut: () => void }) {
   let view
   switch (route.page) {
     case 'projects': view = <ProjectsPage />; break
-    case 'workspace': view = <Workspace open={id => go('live', id)} />; break
-    case 'live': view = route.id ? <RunPage id={route.id} live back={() => go('history')} />
-      : <CurrentExecution open={id => go('live', id)} workspace={() => go('workspace')} />; break
-    case 'history': view = route.id ? <RunPage id={route.id} live={false} back={() => go('history')} />
+    case 'workspace': view = <Workspace key={draft?.id || 'blank'} reuse={draft} open={id => go('live', id)} />; break
+    case 'live': view = route.id ? <RunPage id={route.id} live back={() => go('history')} reuse={reuse} />
+      : <CurrentExecution open={id => go('live', id)} workspace={workspace} />; break
+    case 'history': view = route.id ? <RunPage id={route.id} live={false} back={() => go('history')} reuse={reuse} />
       : <HistoryPage open={id => go('history', id)} />; break
     case 'usage': view = <UsagePage />; break
     case 'settings': view = <SettingsPage />; break
     default: view = <OverviewPage open={id => go('history', id)} openLive={id => go('live', id)}
-      workspace={() => go('workspace')} history={() => go('history')} />
+      workspace={workspace} history={() => go('history')} />
   }
   return <div className="shell">
     <aside className="sidebar">
@@ -93,7 +96,7 @@ function Dashboard({ signedOut }: { signedOut: () => void }) {
     </aside>
     <div className="body">
       <header className="topbar"><span>Control Center <ChevronRight size={14} /> <strong>{title}</strong></span>
-        <span className="top-version">v0.3</span></header>
+        <span className="top-version">v0.4</span></header>
       <main className="content" id="main-content">{view}</main>
     </div>
   </div>

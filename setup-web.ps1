@@ -22,6 +22,8 @@ try {
     try {
         & $agentBridgeNpm ci --no-fund --no-audit
         if ($LASTEXITCODE -ne 0) { throw 'Could not install frontend dependencies.' }
+        & $agentBridgeNpm test
+        if ($LASTEXITCODE -ne 0) { throw 'Frontend tests failed.' }
         & $agentBridgeNpm run typecheck
         if ($LASTEXITCODE -ne 0) { throw 'Frontend type checking failed.' }
         & $agentBridgeNpm run build

@@ -1,6 +1,7 @@
 """Single-origin FastAPI application served on Windows loopback."""
 
 import asyncio
+from argparse import Namespace
 from contextlib import asynccontextmanager
 import hmac
 import json
@@ -16,11 +17,14 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from agentbridge import History, REVIEW_PROFILES, ROOT
+from agentbridge import History, REVIEW_PROFILES, ROOT, resolve_config
+from bridge_autonomous import ISOLATION_MESSAGE
+from bridge_isolation import has_autonomous_isolation
 from bridge_lock import Lease
+from bridge_models import discover_models
 from bridge_projects import ProjectError, safe_path
 from control_center.execution import ACTIVE, BusyError, ExecutionManager
-from control_center.storage import Projects, RunHistory
+from control_center.storage import Projects, RunHistory, read_json, write_json
 
 
 PORT = 8765
@@ -36,7 +40,7 @@ class Login(BaseModel):
 class Submission(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assignment: str = Field(min_length=1, max_length=12000)
-    mode: Literal["discuss", "develop", "audit"]
+    mode: Literal["discuss", "develop", "audit", "autonomous"]
     project: str | None = Field(default=None, max_length=64)
     antigravity_model: str | None = Field(default=None, max_length=120)
     codex_model: str | None = Field(default=None, max_length=120)
@@ -46,6 +50,13 @@ class Submission(BaseModel):
     base_ref: str | None = Field(default=None, max_length=200)
     dry_run: StrictBool = False
     authorized: StrictBool = False
+    criteria: list[str] | None = Field(default=None, max_length=16)
+    policy: dict | None = None
+
+
+class Authorization(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    authorized: StrictBool
 
 
 def access_key(root):
@@ -198,6 +209,32 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
     def put_project(name: str, body: dict):
         return History.redact(projects.save(name, body))
 
+    @app.get("/api/projects/{name}/memory")
+    def project_memory(name: str):
+        return History.redact(projects.memory(name).view())
+
+    @app.put("/api/projects/{name}/memory")
+    def update_memory(name: str, body: dict):
+        memory = projects.memory(name)
+        memory.set_owner(body)
+        return History.redact(memory.view())
+
+    @app.get("/api/models")
+    def models():
+        return read_json(projects.private / "models.json", {})
+
+    @app.post("/api/models/refresh")
+    def refresh_models():
+        config = resolve_config(projects.settings()["engine"], Namespace())
+        catalog = History.redact(discover_models(config, root))
+        write_json(projects.private / "models.json", catalog)
+        return catalog
+
+    @app.get("/api/autonomous")
+    def autonomy_status():
+        available = has_autonomous_isolation()
+        return {"available": available, "message": None if available else ISOLATION_MESSAGE}
+
     @app.get("/api/profiles")
     def profiles():
         return REVIEW_PROFILES
@@ -211,6 +248,8 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
             raise HTTPException(400, "A diff base is only available in AUDIT.")
         if not body.dry_run and not body.authorized:
             raise HTTPException(403, "Explicit owner authorization is required.")
+        if body.mode == "autonomous" and not body.dry_run and not has_autonomous_isolation():
+            raise ProjectError("isolation_unavailable", ISOLATION_MESSAGE)
         return manager.start(projects.prepare(data))
 
     @app.get("/api/runs")
@@ -226,7 +265,7 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
             if state is None:
                 raise
             details = {"id": run_id, "mode": state["mode"], "project": state["project"],
-                       "artifacts": [], "events": [], "result": {}, "config": {}}
+                       "artifacts": [], "events": [], "conversation": [], "result": {}, "config": {}}
         return details | {"state": state}
 
     @app.get("/api/runs/{run_id}/artifacts/{name}")
@@ -236,6 +275,12 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
     @app.post("/api/runs/{run_id}/cancel", status_code=202)
     def cancel(run_id: str):
         return manager.cancel(run_id)
+
+    @app.post("/api/runs/{run_id}/resume", status_code=202)
+    def resume(run_id: str, body: Authorization):
+        if not body.authorized:
+            raise HTTPException(403, "Explicit owner authorization is required to resume.")
+        return manager.resume(run_id)
 
     @app.get("/api/runs/{run_id}/events")
     async def stream_events(run_id: str, request: Request):

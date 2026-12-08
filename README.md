@@ -1,4 +1,4 @@
-# AgentBridge v0.3
+# AgentBridge v0.4
 
 AgentBridge connects Antigravity and Codex on Windows using Python 3.12 and the standard library. It reads structured Codex verdicts, tracks each provider’s usage, and keeps private run history locally. The original proof of concept remains in `bridge.ps1`.
 
@@ -25,6 +25,50 @@ Register a repository on **Projects**, then choose a mode and enter an assignmen
 The dashboard stores projects in the same ignored `projects.local.json` used by the CLI. Dashboard defaults and job state are under `.agentbridge-web\`. The storage settings accept optional subfolder names inside the ignored `runs\` and `worktrees\` directories. Verification commands must be explicitly configured with native executables and argument arrays. The web API rejects shell executables, direct Git commands, and inline interpreter evaluation. For Python, use a verifier such as `python.exe -B -m unittest` with an absolute executable path instead of the CLI demo’s inline Python command.
 
 The dashboard permits one active run and shares the live-execution lock with the CLI. It streams controller events and labels agent responses separately. A surviving worker continues across a browser or backend restart. A worker that stopped without a result is marked interrupted, and AgentBridge does not replay model calls. Cancellation uses the engine’s Windows process-tree termination. Programs that detach from that tree may survive forced termination.
+
+## Autonomous sessions
+
+AUTONOMOUS starts with an owner objective, explicit acceptance criteria and a one-time policy authorization. A tools-disabled Codex Manager proposes a structured plan. Python validates the task graph, allowed paths, model routing, review floors, verification references and available calls. The controller runs eligible tasks sequentially through the same implementation, verification and review loop as DEVELOP. Approved tasks receive local checkpoints on a shared session branch. The controller runs final regression verification and requests a structured Manager assessment before reporting objective completion. Acceptance remains manual.
+
+The default policy allows three tasks, two cycles per task and twelve total calls, including planning and assessment. The hard ceilings are six tasks and 26 calls. Remediation starts only when its review and the reserved remaining work still fit. **Refresh model lists** reads the Antigravity catalog and bundled Codex catalog without inference. Live sessions validate against the installed catalogs. Model recommendations stay within the authorized list.
+
+Conversation is the default run view. The Plan tab shows Manager recommendations alongside controller-recorded task states, reviews and checkpoints. Project memory separates owner-approved decisions, conventions and specifications from prior outcomes and Manager recommendations.
+
+### Isolation and recovery
+
+Live AUTONOMOUS requires a disposable target and a Windows AppContainer token with only the allowed capabilities. Normal desktop execution is unavailable in this mode. AgentBridge does not provision an AppContainer, and a live run inside one has not been verified. AppContainer filesystem access depends on Windows permissions granted to its identity. Antigravity’s own filesystem confinement remains unverified. Keep repositories for this mode under `disposable-projects\` or at `demo-project\` and use fixtures without sensitive data. [Microsoft AppContainer isolation documentation](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation)
+
+An interrupted dashboard session can resume only after explicit owner authorization, with its original policy and cumulative allowance. The preserved worktree must still match its recorded checkpoint. Uncertain calls are counted and their tasks are not replayed. Independent pending tasks can continue, while tasks that depend on uncertain work remain blocked. An attempted final assessment is never replayed. Manager recommendations do not create new tasks after plan validation, and path, criterion and command references bound executable scope. Human intent in free-text task descriptions cannot be proven mechanically.
+
+### Preview against a disposable repository
+
+From the AgentBridge directory, create a new fixture and use the checked-in examples. This dry run reads the baseline and validates the policy. It generates no Manager plan, model call or worktree.
+
+```powershell
+$git = (Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+if (-not $git) { $git = Join-Path $env:ProgramFiles 'Git\cmd\git.exe' }
+$env:AGENTBRIDGE_AUTONOMOUS_DEMO = Join-Path (Get-Location).Path ('disposable-projects\queue-' + [guid]::NewGuid().ToString('N'))
+$env:AGENTBRIDGE_PYTHON = py -3.12 -c "import sys; print(sys.executable)"
+New-Item -ItemType Directory -Path $env:AGENTBRIDGE_AUTONOMOUS_DEMO | Out-Null
+@'
+def normalize(value):
+    return value
+'@ | Set-Content -Encoding ascii (Join-Path $env:AGENTBRIDGE_AUTONOMOUS_DEMO 'queue_demo.py')
+@'
+import unittest
+from queue_demo import normalize
+
+class QueueTests(unittest.TestCase):
+    def test_normalize(self):
+        self.assertEqual(normalize("  SAMPLE  "), "sample")
+'@ | Set-Content -Encoding ascii (Join-Path $env:AGENTBRIDGE_AUTONOMOUS_DEMO 'test_queue_demo.py')
+& $git -C $env:AGENTBRIDGE_AUTONOMOUS_DEMO init -b main
+& $git -C $env:AGENTBRIDGE_AUTONOMOUS_DEMO add -- queue_demo.py test_queue_demo.py
+& $git -C $env:AGENTBRIDGE_AUTONOMOUS_DEMO -c 'user.name=AgentBridge Demo' -c 'user.email=demo@example.invalid' commit -m 'Create disposable baseline'
+py -3.12 .\agentbridge.py --mode autonomous --project autonomous-demo --projects .\projects.autonomous.example.json --git-executable $git --policy .\autonomous.policy.example.json --criteria "normalize trims and lowercases input." --dry-run "Implement queue normalization."
+```
+
+To use the dashboard, register the same absolute repository path on **Projects**. Enter `.` as the working directory, both fixture files as allowed paths, and the absolute Python path followed by `-B`, `-m`, and `unittest` on separate argument lines. On **Workspace**, select **AUTONOMOUS**, enter the objective and criterion, confirm the target is disposable and authorize checkpoints in the policy, then select **Dry run**. The full implementation and remediation sequence can be tested with the mocked agents in `test_autonomous.py`.
 
 Git worktrees isolate Git changes. Antigravity’s terminal sandbox does not establish filesystem confinement to the worktree, so use trusted, disposable targets without sensitive data. Verification commands run with the local account’s permissions. History contains sanitized logs. Large diff previews can be truncated in the dashboard, with the original artifact retained locally. Manual acceptance commands are available for copying.
 
@@ -123,7 +167,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Worktree commit failed.' }
 
 - Git worktrees isolate Git changes. Antigravity uses plan mode for DISCUSS and `accept-edits` for DEVELOP, with its terminal sandbox in both modes. Its installed help does not establish filesystem confinement or enforce the source allowlist. Use disposable targets with no sensitive data. Codex uses its read-only shell sandbox. Scope checks apply to the context supplied by the bridge.
 - AgentBridge rejects unsupported links and reparse points in inspected trees, checks Git state around agent and verification calls, and declines approval on unexpected changes. These checks observe the state at those checkpoints. Verification commands run with the current account’s filesystem permissions.
-- A local lock prevents simultaneous AgentBridge development sessions against the same Git common directory. A hard kill can leave a lock directory at `agentbridge-develop.lock` in that Git directory. Confirm the earlier process has stopped before manually removing the stale lock. Ctrl+C attempts Windows process-tree cancellation. Branches and worktrees are preserved after both success and failure.
+- A process-owned lock prevents simultaneous AgentBridge development sessions against the same Git common directory. If an earlier version left a legacy `agentbridge-develop.lock` directory, confirm that process has stopped before removing the stale directory. Ctrl+C attempts Windows process-tree cancellation. Branches and worktrees are preserved after both success and failure.
 - AgentBridge initiates no merge, push, reset, retry, model escalation, or paid API fallback. Invocation allowances count launches from AgentBridge. Provider quotas, billing, and CLI-internal transport behavior are separate.
 - The Git-ignored `runs\` directory contains assignments, configuration, Git baselines, inventories, diffs, verification output, reviews, events, usage, and outcomes. Per-field usage is unknown if any corresponding invocation omits it. Logs filter recognized credentials. Scoped diff artifacts exclude unauthorized paths and may contain redactions. Inspect the preserved worktree for the exact changes. The CLIs may maintain separate local history, and Antigravity’s process arguments can be visible to local process inspection.
 
@@ -141,6 +185,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Worktree commit failed.' }
 ```powershell
 .\.venv-web\Scripts\python.exe -m unittest -v
 Push-Location .\web
+npm.cmd test
 npm.cmd run typecheck
 npm.cmd run build
 Pop-Location

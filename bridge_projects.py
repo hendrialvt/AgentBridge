@@ -10,6 +10,7 @@ import shutil
 import stat
 
 from bridge_adapters import child_env, run_process
+from bridge_lock import Lease
 
 
 DEVELOP_LIMITATION = (
@@ -23,6 +24,10 @@ PRIVATE_NAMES = re.compile(
     r"^(?:auth|credentials|secrets)\.json$|^id_(?:rsa|dsa|ecdsa|ed25519)$|\.(?:pem|key|pfx|p12)$)",
     re.I,
 )
+SHELL_VERIFIERS = {"cmd", "powershell", "pwsh", "bash", "sh", "zsh", "fish", "wscript", "cscript",
+                   "mshta", "rundll32", "regsvr32", "wsl", "env", "busybox", "script", "ssh", "schtasks", "git"}
+INLINE_FLAGS = {"python": r"^-[bBdEiIOPqRsSuvWxX]*c", "py": r"^-[bBdEiIOPqRsSuvWxX]*c",
+                "node": r"^-[ep]", "perl": r"^-[eE]", "ruby": r"^-e", "php": r"^-r"}
 
 
 class ProjectError(ValueError):
@@ -71,6 +76,18 @@ def safe_path(path):
 
 def is_private(path):
     return any(PRIVATE_NAMES.search(part) for part in PurePosixPath(path).parts)
+
+
+def validate_verifiers(commands):
+    for command in commands:
+        executable = Path(command.argv[0]).stem.lower()
+        arguments = command.argv[1:]
+        eval_flags = ("--eval", "--command", "--encodedcommand", "--exec")
+        inline = any(flag.lower().split("=", 1)[0] in eval_flags for flag in arguments)
+        short = next((pattern for name, pattern in INLINE_FLAGS.items() if executable.startswith(name)), None)
+        require(executable not in SHELL_VERIFIERS and not inline
+                and not (short and any(re.match(short, flag) for flag in arguments)),
+                "invalid_verification", "Use a native verifier or a local test module. Shells and inline evaluation are disabled.")
 
 
 @dataclass(frozen=True)
@@ -140,7 +157,7 @@ class Project:
             safe_path(candidate)
             require(candidate.is_dir(), "invalid_project", "An authorized working directory does not exist.")
         verification = tuple(Verification.load(command, directories) for command in item["verification"])
-        require(mode != "develop" or verification, "invalid_project",
+        require(mode not in ("develop", "autonomous") or verification, "invalid_project",
                 "DEVELOP requires at least one explicitly configured verification command.")
         return cls(name, repository, directories, allowed, verification, item["instructions"],
                    item.get("antigravity_model"), item.get("codex_model"), item.get("codex_reasoning_effort"))
@@ -283,6 +300,9 @@ class EngineeringRun:
         self.head = None
         self.branch = None
         self.common = None
+        self.worktree_head = None
+        self.task_paths = None
+        self.target_ref = None
 
     @property
     def cwd(self):
@@ -292,42 +312,58 @@ class EngineeringRun:
         return path
 
     @contextmanager
-    def session(self, dry_run=False):
+    def session(self, dry_run=False, *, before_checkout=None, resume=None):
         target = self.project.repository
         self.common = self.git.verify_root(target)
         self.git.check_index(target)
         self.head = self.git.text(target, "rev-parse", "--verify", "HEAD^{commit}")
+        self.target_ref = self.git.run(target, "symbolic-ref", "-q", "HEAD", codes=(0, 1))
         self.baseline = self.git.text(target, "rev-parse", "--verify", "--end-of-options",
                                       self.base_ref + "^{commit}") if self.base_ref else self.head
-        self.history.write("project.json", {
-            **self.project.snapshot(), "mode": self.mode, "starting_commit": self.head,
-            "diff_base": self.baseline, "worktree": None,
-        })
+        if resume is None:
+            self.history.write("project.json", {
+                **self.project.snapshot(), "mode": self.mode, "starting_commit": self.head,
+                "diff_base": self.baseline, "worktree": None,
+            })
         if self.mode == "audit":
             inspect_files(target)
             yield
             return
         require(not (self.parent.is_relative_to(target) or target.is_relative_to(self.parent)),
                 "invalid_project", "The development target and worktree storage must be separate.")
-        inspect_files(target, check_private=False)
+        inspect_files(target, check_private=self.mode == "autonomous")
         require(self.git.clean(target), "dirty_repository", "The target repository is dirty.")
         if dry_run:
             yield
             return
-        lock = self.common / "agentbridge-develop.lock"
-        try:
-            lock.mkdir()
-        except FileExistsError:
-            raise ProjectError("repository_locked", "Another development run holds the repository lock.") from None
-        try:
+        legacy_lock = self.common / "agentbridge-develop.lock"
+        lock = self.common / "agentbridge-develop.lease"
+        safe_path(lock)
+        require(not legacy_lock.exists(), "repository_locked", "A legacy development lock is present.")
+        with Lease(lock) as acquired:
+            require(acquired, "repository_locked", "Another development run holds the repository lock.")
             self.check_target()
             entries = self.git.run(target, "ls-tree", "-r", "-z", self.baseline)
             require(all(not is_private(entry.split(b"\t", 1)[1].decode("utf-8"))
                         for entry in entries.split(b"\0") if entry),
                     "private_path", "The baseline contains a known credential-file path.")
+            if before_checkout is not None and before_checkout() is False:
+                yield
+                return
             self.branch = "agentbridge/" + self.history.path.name
             self.root = self.parent / self.history.path.name
             safe_path(self.root)
+            if resume is not None:
+                require(self.head == resume["starting_commit"], "target_changed", "The original repository changed since authorization.")
+            if resume is not None and (self.root.exists() or self.head != resume["checkpoint"]
+                                       or any(call["task"] for call in resume["calls"])):
+                self.worktree_head = self.baseline = resume["checkpoint"]
+                self.assert_repository()
+                inspect_files(self.root)
+                require(self.git.clean(self.root) and not self.git.run(self.root, "ls-files", "--others", "-z"),
+                        "resume_dirty", "The preserved worktree contains changes after its last recorded checkpoint.")
+                yield
+                return
             self.parent.mkdir(parents=True, exist_ok=True)
             self.history.write("project.json", {
                 **self.project.snapshot(), "mode": self.mode, "starting_commit": self.head,
@@ -338,21 +374,23 @@ class EngineeringRun:
             self.history.show(f"Worktree: {self.root}\nBranch: {self.branch}")
             self.assert_repository()
             yield
-        finally:
-            lock.rmdir()
 
     def check_target(self):
         target = self.project.repository
         inspect_files(target, check_private=False)
         require(self.git.verify_root(target) == self.common
                 and self.git.text(target, "rev-parse", "--verify", "HEAD^{commit}") == self.head
+                and self.git.run(target, "symbolic-ref", "-q", "HEAD", codes=(0, 1)) == self.target_ref
                 and self.git.clean(target), "target_changed", "The original repository changed during this run.")
+
+    def allows(self, path):
+        return self.project.allows(path) and (self.task_paths is None or path in self.task_paths)
 
     def assert_repository(self):
         require(self.git.verify_root(self.root) == self.common
-                and self.git.text(self.root, "rev-parse", "--verify", "HEAD^{commit}") == self.head,
+                and self.git.text(self.root, "rev-parse", "--verify", "HEAD^{commit}") == (self.worktree_head or self.head),
                 "repository_changed", "The repository identity or HEAD changed during this run.")
-        if self.mode == "develop":
+        if self.mode != "audit":
             require(self.git.text(self.root, "symbolic-ref", "HEAD") == "refs/heads/" + self.branch,
                     "repository_changed", "The development worktree changed branches.")
             self.check_target()
@@ -362,7 +400,7 @@ class EngineeringRun:
         inspect_files(self.root)
         self.assert_repository()
         options = ("--no-renames", "--no-ext-diff", "--no-textconv")
-        staged = self.git.run(self.root, "diff", *options, "--cached", "--name-only", "-z", self.head, "--")
+        staged = self.git.run(self.root, "diff", *options, "--cached", "--name-only", "-z", self.worktree_head or self.head, "--")
         tracked = self.git.run(self.root, "diff", *options, "--name-only", "-z", self.baseline, "--")
         untracked = self.git.run(self.root, "ls-files", "--others", "-z")
         inventory = {}
@@ -372,10 +410,10 @@ class EngineeringRun:
                     path = relative_path(value.decode("utf-8"))
                     inventory.setdefault(path, []).append(kind)
         self.history.write(f"changes-{label}.json", [
-            {"path": path, "kinds": kinds, "allowed": self.project.allows(path)}
+            {"path": path, "kinds": kinds, "allowed": self.allows(path)}
             for path, kinds in sorted(inventory.items())
         ])
-        allowed = [path for path in sorted(inventory) if self.project.allows(path)]
+        allowed = [path for path in sorted(inventory) if self.allows(path)]
         diff = bytearray()
         staged_diff = bytearray()
         for path in allowed:
@@ -385,12 +423,12 @@ class EngineeringRun:
             if "untracked" in inventory[path]:
                 diff.extend(self.git.run(self.root, "diff", "--no-index", *flags, "--", "/dev/null", path, codes=(0, 1)))
             if "staged" in inventory[path]:
-                staged_diff.extend(self.git.run(self.root, "diff", *flags, "--cached", self.head, "--", path))
+                staged_diff.extend(self.git.run(self.root, "diff", *flags, "--cached", self.worktree_head or self.head, "--", path))
         text = diff.decode("utf-8", errors="backslashreplace")
         self.history.write_text(f"diff-{label}.patch", text)
         if staged_diff:
             self.history.write_text(f"staged-diff-{label}.patch", staged_diff.decode("utf-8", errors="backslashreplace"))
-        if self.mode == "develop":
+        if self.mode != "audit":
             require(len(allowed) == len(inventory), "out_of_scope", "The worktree contains unauthorized changes.")
             require(not staged, "unexpected_index", "The agent or verification command staged changes.")
         return inventory, text
@@ -420,13 +458,17 @@ class EngineeringRun:
                 break
         return files
 
-    def verify(self, cycle, snapshot):
+    def verify(self, cycle, snapshot, *, label=None, selected=None, event_fields=None):
         results = []
-        for index, command in enumerate(self.project.verification, 1):
+        label = str(cycle) if label is None else label
+        event_fields = {} if event_fields is None else event_fields
+        selected = range(1, len(self.project.verification) + 1) if selected is None else selected
+        for index in selected:
+            command = self.project.verification[index - 1]
             cwd = self.root / command.cwd
             safe_path(cwd)
             self.history.show(f"[verification] Running configured command {index} in {command.cwd}")
-            self.history.event("verification_started", cycle=cycle, command=index, cwd=command.cwd)
+            self.history.event("verification_started", cycle=cycle, command=index, cwd=command.cwd, **event_fields)
             result, stdout, stderr = run_process(command.argv, cwd, command.timeout_seconds)
             record = {
                 "argv": list(command.argv), "cwd": command.cwd, "exit_code": result.exit_code,
@@ -435,12 +477,28 @@ class EngineeringRun:
                 "stderr": stderr.decode("utf-8", errors="backslashreplace"),
             }
             results.append(record)
-            self.history.write(f"verification-{cycle}.json", results)
-            self.history.event("verification_finished", cycle=cycle, command=index, exit_code=result.exit_code)
+            self.history.write(f"verification-{label}.json", results)
+            self.history.event("verification_finished", cycle=cycle, command=index, exit_code=result.exit_code, **event_fields)
             if result.error and result.error["kind"] == "cancelled":
                 raise ProjectError("cancelled", "The owner cancelled verification.")
-            require(self.capture(f"{cycle}-verify-{index}") == snapshot,
+            require(self.capture(f"{label}-verify-{index}") == snapshot,
                     "verification_changed_files", "A verification command changed the reviewed worktree.")
             require(not result.error and result.exit_code == 0,
                     "verification_failed", f"Configured verification command {index} failed.")
         return results
+
+    def checkpoint(self, task_id, label, snapshot):
+        require(self.capture(label + "-checkpoint") == snapshot and bool(snapshot[0]),
+                "checkpoint_changed", "The verified and reviewed changes shifted before checkpointing.")
+        paths = sorted(snapshot[0])
+        self.git.run(self.root, "add", "-f", "--", *paths)
+        self.git.run(self.root, "-c", "user.name=AgentBridge", "-c", "user.email=agentbridge@local.invalid",
+                     "commit", "--no-gpg-sign", "-m", f"AgentBridge task {task_id}")
+        commit = self.git.text(self.root, "rev-parse", "--verify", "HEAD^{commit}")
+        require(self.git.text(self.root, "rev-parse", "HEAD^") == (self.worktree_head or self.head),
+                "checkpoint_changed", "The checkpoint parent differs from the reviewed baseline.")
+        self.worktree_head = self.baseline = commit
+        self.assert_repository()
+        require(self.git.clean(self.root) and not self.git.run(self.root, "ls-files", "--others", "-z"),
+                "checkpoint_changed", "The worktree changed while recording the checkpoint.")
+        return commit

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 
 export const agents = { antigravity: 'Antigravity', codex: 'Codex' } as const
 export type Agent = keyof typeof agents
-export type Mode = 'discuss' | 'develop' | 'audit'
+export type Mode = 'discuss' | 'develop' | 'audit' | 'autonomous'
 export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
 export const efforts: Effort[] = ['minimal', 'low', 'medium', 'high', 'xhigh']
 export const models = {
@@ -46,28 +46,58 @@ export type RecordedEvent = {
   duration_seconds?: number; remaining_invocations?: number; invocation_limit?: number; usage?: Counts
   verdict?: string; command?: number; baseline?: string; worktree?: string; branch?: string
   outcome?: string; error?: { message: string } | null
+  role?: string; model?: string; task?: string; status?: string
+}
+export type Catalog = Partial<Record<Agent, { id: string; name: string; efforts?: Effort[] }[]>>
+export type Policy = {
+  max_tasks: number; max_invocations: number; max_cycles: number; implementation_models: string[]
+  reviewer_efforts: Effort[]; manager_model: string; manager_effort: Effort
+  minimum_profile: string; checkpoints: boolean; disposable_confirmed: boolean
+}
+export type Session = {
+  objective: string; criteria: Record<string, string>; policy: Policy; checkpoint: string | null
+  plan: { summary: string; disposition: string; tasks: {
+    id: string; title: string; description: string; dependencies: string[]; criteria: string[]
+    model: string; effort: Effort; profile: string; effective_profile: string
+  }[] } | null
+  tasks: Record<string, { status: string; baseline?: string; checkpoint?: string; reason?: string }>
+  calls: { ordinal: number; role: string; provider: Agent; model: string; status: string; task?: string; usage?: Counts }[]
+  remaining_invocations: number; current_task: string | null; outcome: string | null
+  assessment?: { verdict: string; summary: string; blockers: string[]; recommendations: string[] } | null
+}
+export type Message = Partial<RecordedEvent> & {
+  id: string; participant: 'owner' | 'controller' | 'manager' | Agent; text?: string | null; time?: string | null
 }
 export type Run = {
   id: string; config: Partial<EngineConfig> & { review_profile?: string; invocation_limit?: number }
   result: RunResult; project: string | null; mode: Mode; assignment?: string
-  started?: string | null; ended?: string | null; cycles?: number; state?: Job | null
+  started?: string | null; ended?: string | null; cycles?: number; state?: Job | null; models?: string[]
 }
 export type Acceptance = {
   inspect?: string[][]; manual_steps?: string[]; commit_after_manual_staging?: string[]
   apply_after_manual_confirmation?: string[]
 }
 export type Detail = Run & {
-  events: RecordedEvent[]; artifacts: string[]; project_details?: { starting_commit?: string; worktree?: string }
+  events: RecordedEvent[]; artifacts: string[]; conversation?: Message[]; session?: Session | null
+  project_details?: { starting_commit?: string; worktree?: string; branch?: string }
   acceptance?: Acceptance
 }
 export type UsageRow = { label: string; provider: Agent; invocations: number; usage: Counts }
-export type Usage = Record<'provider' | 'model' | 'project' | 'day', UsageRow[]>
+export type Usage = Record<'provider' | 'role' | 'model' | 'project' | 'day', UsageRow[]>
 export type Overview = { agents: Record<Agent, boolean>; active: Job | null; cli_active: boolean; recent: Run[]; usage: UsageRow[] }
 
 export const count = (value?: number | null) => value == null ? 'Unknown' : value.toLocaleString()
 export const human = (value?: string | null) => value ? value.replaceAll(/[_-]/g, ' ') : 'Unknown'
 export const displayTime = (value?: string | null) => value ? new Date(value).toLocaleString() : '—'
 export const isActive = (job?: Job | null) => Boolean(job && ['queued', 'running', 'cancelling'].includes(job.status))
+
+export function outcomeLabel(mode: Mode, outcome?: string) {
+  if (outcome === 'approved') return { discuss: 'Proposal approved', develop: 'Implementation approved',
+    audit: 'Audit passed', autonomous: 'Implementation approved' }[mode]
+  if (outcome === 'objective_completed') return 'Objective completed'
+  if (outcome === 'invocation_limit') return 'Invocation limit reached'
+  return outcome || 'unfinished'
+}
 
 export async function api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {
   const response = await fetch('/api' + path, {

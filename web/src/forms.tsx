@@ -1,6 +1,8 @@
 import { useState, type FormEvent } from 'react'
-import { ArrowRight, CircleHelp, FlaskConical, FolderGit2, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react'
-import { api, useLoad, type Effort, type EngineConfig, type Job, type Mode, type Project, type Settings } from './api'
+import { ArrowRight, CircleHelp, FlaskConical, FolderGit2, Plus, RefreshCw, Save, ShieldCheck, Trash2 } from 'lucide-react'
+import { api, useLoad, efforts, models, type Catalog, type Detail, type Effort, type EngineConfig,
+  type Job, type Mode, type Policy, type Project, type Settings } from './api'
+import { authorizeChange } from './conversation'
 import { Blank, Button, EffortSelect, ErrorText, Field, ModelInput, PageTop, Panel } from './ui'
 
 const lines = (value: string) => value.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
@@ -109,17 +111,76 @@ export function ProjectsPage() {
         <div className="form-actions"><span role="status">{feedback.success || 'Saving a project does not authorize a run.'}</span>
           <Button type="submit" tone="primary" disabled={busy}><Save size={15} /> {busy ? 'Validating…' : 'Save project'}</Button></div>
       </form>
+      {selection && <div className="project-memory"><ProjectMemory key={selection} name={selection} /></div>}
     </div>
   </>
 }
 
-export function Workspace({ open }: { open: (id: string) => void }) {
+type Memory = { owner: Partial<Record<'decisions' | 'conventions' | 'specifications', string[]>>;
+  recorded: { objective?: string; outcome?: string; tasks?: Record<string, { status: string }>; manager_recommendations?: string[]
+    blocker?: { message: string } | string[] | null; last_verification?: { artifact: string; exit_codes: (number | null)[] } | null } }
+
+function ProjectMemory({ name }: { name: string }) {
+  const path = '/projects/' + encodeURIComponent(name) + '/memory'
+  const { data, error } = useLoad<Memory>(path)
+  return <Panel title="Project memory">
+    <ErrorText>{error}</ErrorText>
+    {data && <MemoryEditor path={path} data={data} />}
+  </Panel>
+}
+
+function MemoryEditor({ path, data }: { path: string; data: Memory }) {
+  const fields = { decisions: 'Approved architecture decisions', conventions: 'Accepted conventions', specifications: 'Relevant specifications' } as const
+  const [values, setValues] = useState({ decisions: data.owner.decisions?.join('\n') || '',
+    conventions: data.owner.conventions?.join('\n') || '', specifications: data.owner.specifications?.join('\n') || '' })
+  const [error, setError] = useState('')
+  const [status, setStatus] = useState('')
+  const save = async () => {
+    setError(''); setStatus('')
+    try { await api(path, 'PUT', Object.fromEntries(Object.entries(values).map(([key, value]) => [key, lines(value)])))
+      setStatus('Owner records saved.') }
+    catch (err) { setError((err as Error).message) }
+  }
+  return <div className="panel-body stack">
+    {Object.keys(fields).map(key => {
+      const field = key as keyof typeof fields
+      return <Field key={field} label={fields[field]} hint="One record per line.">
+        <textarea rows={2} value={values[field]} onChange={e => setValues(old => ({ ...old, [field]: e.target.value }))} />
+      </Field>
+    })}
+    <ErrorText>{error}</ErrorText>
+    <Button onClick={() => void save()}><Save size={15} /> Save owner records</Button><span role="status">{status}</span>
+    {data.recorded.objective && <div className="notice"><div><strong>Previous session</strong><p>{data.recorded.objective}</p>
+      {data.recorded.outcome && <p>{data.recorded.outcome.replaceAll('_', ' ')}</p>}
+      {Object.entries(data.recorded.tasks || {}).map(([id, task]) => <p key={id}>{id} · {task.status}</p>)}
+      {data.recorded.last_verification && <p>Last verification · {data.recorded.last_verification.artifact} · Exit codes {data.recorded.last_verification.exit_codes.map(code => code ?? 'unknown').join(', ')}</p>}
+      {data.recorded.blocker && (Array.isArray(data.recorded.blocker)
+        ? data.recorded.blocker.map(item => <p className="warning-text" key={item}>{item}</p>)
+        : <p className="warning-text">{data.recorded.blocker.message}</p>)}
+      {data.recorded.manager_recommendations?.map((item, i) => <p key={i}>Manager recommendation · {item}</p>)}</div></div>}
+  </div>
+}
+
+const defaultPolicy: Policy = {
+  max_tasks: 3, max_invocations: 12, max_cycles: 2, implementation_models: models.antigravity.slice(0, 2),
+  reviewer_efforts: ['low', 'medium'], manager_model: 'gpt-6.2-sol', manager_effort: 'medium',
+  minimum_profile: 'STANDARD', checkpoints: false, disposable_confirmed: false,
+}
+
+export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?: Detail }) {
   const projects = useLoad<Record<string, Project>>('/projects')
   const profiles = useLoad<Record<string, string>>('/profiles')
   const settings = useLoad<Settings>('/settings')
-  const [mode, setMode] = useState<Mode>('discuss')
-  const [project, setProject] = useState('')
-  const [assignment, setAssignment] = useState('')
+  const discovered = useLoad<Catalog>('/models')
+  const isolation = useLoad<{ available: boolean; message?: string }>('/autonomous')
+  const [catalog, setCatalog] = useState<Catalog>()
+  const [refreshing, setRefreshing] = useState(false)
+  const [mode, setMode] = useState<Mode>(reuse?.mode || 'discuss')
+  const [project, setProject] = useState(reuse?.project || '')
+  const [assignment, setAssignment] = useState(reuse?.assignment || '')
+  const [criteria, setCriteria] = useState(Object.values(reuse?.session?.criteria || {}).join('\n'))
+  const [policy, setPolicy] = useState<Policy>(reuse?.session
+    ? { ...reuse.session.policy, checkpoints: false, disposable_confirmed: false } : defaultPolicy)
   const [agy, setAgy] = useState('')
   const [codex, setCodex] = useState('')
   const [effort, setEffort] = useState('')
@@ -133,6 +194,17 @@ export function Workspace({ open }: { open: (id: string) => void }) {
     setter(value)
     setAuthorized(false)
   }
+  const setPolicyValue = <K extends keyof Policy>(key: K, value: Policy[K]) => {
+    const next = { ...policy, [key]: value }
+    setAuthorized(old => authorizeChange(old, policy, next))
+    setPolicy(next)
+  }
+  const refresh = async () => {
+    setRefreshing(true); setError('')
+    try { setCatalog(await api<Catalog>('/models/refresh', 'POST')) }
+    catch (reason) { setError((reason as Error).message) }
+    finally { setRefreshing(false) }
+  }
   const submit = async (preview: boolean) => {
     setBusy(true)
     setError('')
@@ -142,14 +214,18 @@ export function Workspace({ open }: { open: (id: string) => void }) {
         antigravity_model: agy || null, codex_model: codex || null, codex_reasoning_effort: effort || null,
         max_review_cycles: cycles ? Number(cycles) : null, review_profile: profile,
         base_ref: mode === 'audit' ? base || null : null, dry_run: preview, authorized: preview ? false : authorized,
+        criteria: mode === 'autonomous' ? lines(criteria) : null, policy: mode === 'autonomous' ? policy : null,
       })
       open(job.id)
     } catch (reason) { setError((reason as Error).message) }
     finally { setBusy(false) }
   }
   const current = mode === 'discuss' ? undefined : projects.data?.[project]
-  const limits = mode === 'audit' ? 1 : Number(cycles || settings.data?.engine.max_review_cycles || 1) * 2
-  const ready = Boolean(assignment.trim() && (mode === 'discuss' || project))
+  const autonomous = mode === 'autonomous'
+  const available = catalog || discovered.data
+  const limits = autonomous ? policy.max_invocations : mode === 'audit' ? 1 : Number(cycles || settings.data?.engine.max_review_cycles || 1) * 2
+  const ready = Boolean(assignment.trim() && (mode === 'discuss' || project) &&
+    (!autonomous || (lines(criteria).length && policy.checkpoints && policy.disposable_confirmed)))
   return <>
     <PageTop title="Workspace" text="Prepare an assignment and choose how the agents should collaborate." />
     <ErrorText>{error || projects.error || profiles.error || settings.error}</ErrorText>
@@ -160,7 +236,7 @@ export function Workspace({ open }: { open: (id: string) => void }) {
             <div className="form-grid">
               <Field label="Operating mode"><select value={mode} onChange={e => change(setMode, e.target.value as Mode)}>
                 <option value="discuss">DISCUSS · Advisory proposal</option><option value="develop">DEVELOP · Isolated implementation</option>
-                <option value="audit">AUDIT · Independent review</option>
+                <option value="audit">AUDIT · Independent review</option><option value="autonomous">AUTONOMOUS · Objective and tasks</option>
               </select></Field>
               <Field label="Project"><select value={mode === 'discuss' ? '' : project} disabled={mode === 'discuss'}
                 onChange={e => change(setProject, e.target.value)}>
@@ -170,38 +246,46 @@ export function Workspace({ open }: { open: (id: string) => void }) {
             </div>
             {mode === 'audit' && <Field label="Diff base" hint="Optional commit or Git ref. Defaults to HEAD.">
               <input className="mono" value={base} onChange={e => change(setBase, e.target.value)} /></Field>}
-            <Field label="Owner assignment"><textarea className="assignment-input" rows={9} value={assignment} maxLength={12000}
+            <Field label={autonomous ? 'Engineering objective' : 'Owner assignment'}><textarea className="assignment-input" rows={9} value={assignment} maxLength={12000}
               placeholder="Describe the task, desired behavior, and acceptance criteria."
               onChange={e => change(setAssignment, e.target.value)} /></Field>
+            {autonomous && <Field label="Acceptance criteria" hint="One criterion per line.">
+              <textarea rows={4} value={criteria} onChange={e => change(setCriteria, e.target.value)} />
+            </Field>}
           </div>
         </Panel>
-        <Panel title="Models and review">
+        <Panel title="Models and review" action={<Button disabled={refreshing} onClick={() => void refresh()}>
+          <RefreshCw size={14} /> {refreshing ? 'Refreshing…' : 'Refresh model lists'}</Button>}>
           <div className="panel-body form-grid">
-            {mode !== 'audit' && <Field label="Antigravity model"><ModelInput agent="antigravity" value={agy} change={value => change(setAgy, value)}
+            {mode !== 'audit' && !autonomous && <Field label="Antigravity model"><ModelInput agent="antigravity" catalog={available} value={agy} change={value => change(setAgy, value)}
               placeholder={current?.antigravity_model || settings.data?.engine.antigravity_model} /></Field>}
-            <Field label="Codex model"><ModelInput agent="codex" value={codex} change={value => change(setCodex, value)}
+            <Field label="Codex reviewer model"><ModelInput agent="codex" catalog={available} value={codex} change={value => change(setCodex, value)}
               placeholder={current?.codex_model || settings.data?.engine.codex_model} /></Field>
-            <Field label="Reviewer reasoning"><EffortSelect inherit value={effort} change={value => change(setEffort, value)} /></Field>
-            <Field label="Review profile"><select value={profile} onChange={e => change(setProfile, e.target.value)}>
+            {!autonomous && <Field label="Reviewer reasoning"><EffortSelect inherit value={effort} change={value => change(setEffort, value)} /></Field>}
+            {!autonomous && <Field label="Review profile"><select value={profile} onChange={e => change(setProfile, e.target.value)}>
               {['PRACTICAL', 'STANDARD', 'STRICT'].map(value => <option key={value}>{value}</option>)}
-            </select></Field>
-            {mode !== 'audit' && <Field label="Maximum review cycles"><select value={cycles} onChange={e => change(setCycles, e.target.value)}>
+            </select></Field>}
+            {mode !== 'audit' && !autonomous && <Field label="Maximum review cycles"><select value={cycles} onChange={e => change(setCycles, e.target.value)}>
               <option value="">Use default</option><option value="1">1 review cycle</option><option value="2">2 review cycles</option>
             </select></Field>}
           </div>
         </Panel>
+        {autonomous && <PolicyEditor policy={policy} edit={setPolicyValue} catalog={available}
+          reviewer={codex || current?.codex_model || settings.data?.engine.codex_model || 'gpt-6.2-sol'} />}
       </div>
       <div className="stack">
         <Panel title="Execution">
           <div className="panel-body stack">
             <div className="limit-display"><span>Agent invocation limit</span><strong>{limits}</strong></div>
-            <div className="notice"><ShieldCheck size={17} /><span>{mode === 'develop'
+            <div className="notice"><ShieldCheck size={17} /><span>{autonomous
+              ? isolation.data?.message || 'The live session includes planning, implementation, review, and final assessment. A dry run generates no plan.'
+              : mode === 'develop'
               ? 'Changes stay in a Git worktree. Antigravity filesystem confinement is not established.'
               : 'A dry run validates the setup without calling either agent.'}</span></div>
             <label className="authorize"><input type="checkbox" checked={authorized} onChange={e => setAuthorized(e.target.checked)} />
               <span>Authorize live agent calls for this assignment.</span></label>
             <Button disabled={busy || !ready} onClick={() => void submit(true)}><FlaskConical size={16} /> Dry run</Button>
-            <Button tone="primary" disabled={busy || !ready || !authorized} onClick={() => void submit(false)}>
+            <Button tone="primary" disabled={busy || !ready || !authorized || (autonomous && !isolation.data?.available)} onClick={() => void submit(false)}>
               {busy ? 'Submitting…' : 'Start execution'} <ArrowRight size={16} /></Button>
           </div>
         </Panel>
@@ -209,6 +293,40 @@ export function Workspace({ open }: { open: (id: string) => void }) {
       </div>
     </div>
   </>
+}
+
+function PolicyEditor({ policy, edit, catalog, reviewer }: { policy: Policy; catalog?: Catalog; reviewer: string;
+  edit: <K extends keyof Policy>(key: K, value: Policy[K]) => void }) {
+  const [search, setSearch] = useState('')
+  const choices = catalog?.antigravity || models.antigravity.map(model => ({ id: model, name: model }))
+  const allowedEfforts = catalog?.codex?.find(model => model.id === reviewer)?.efforts || efforts
+  const toggle = <T,>(values: T[], item: T) => values.includes(item) ? values.filter(value => value !== item) : [...values, item]
+  return <Panel title="Operating policy"><div className="panel-body form-grid">
+    <Field label="Maximum tasks"><input type="number" min={1} max={6} value={policy.max_tasks}
+      onChange={e => edit('max_tasks', e.target.valueAsNumber)} /></Field>
+    <Field label="Session invocation allowance"><input type="number" min={4} max={26} value={policy.max_invocations}
+      onChange={e => edit('max_invocations', e.target.valueAsNumber)} /></Field>
+    <Field label="Review cycles per task"><select value={policy.max_cycles} onChange={e => edit('max_cycles', Number(e.target.value))}>
+      <option value="1">1</option><option value="2">2</option></select></Field>
+    <Field label="Minimum review profile"><select value={policy.minimum_profile} onChange={e => edit('minimum_profile', e.target.value)}>
+      {['PRACTICAL', 'STANDARD', 'STRICT'].map(value => <option key={value}>{value}</option>)}</select></Field>
+    <Field label="Manager model"><ModelInput agent="codex" id="manager" catalog={catalog} value={policy.manager_model}
+      change={value => edit('manager_model', value)} /></Field>
+    <Field label="Manager reasoning"><EffortSelect value={policy.manager_effort} change={value => edit('manager_effort', value as Effort)} /></Field>
+    <fieldset className="full model-choices"><legend>Authorized implementation models</legend>
+      <input aria-label="Search implementation models" placeholder="Search models" value={search} onChange={e => setSearch(e.target.value)} />
+      <div>{choices.filter(model => (model.name + ' ' + model.id).toLowerCase().includes(search.toLowerCase())).map(model =>
+        <label key={model.id} className="authorize"><input type="checkbox" checked={policy.implementation_models.includes(model.id)}
+          onChange={() => edit('implementation_models', toggle(policy.implementation_models, model.id))} />{model.name}</label>)}</div>
+    </fieldset>
+    <fieldset className="full model-choices"><legend>Authorized reviewer reasoning</legend><div>
+      {allowedEfforts.map(value => <label key={value} className="authorize"><input type="checkbox" checked={policy.reviewer_efforts.includes(value)}
+        onChange={() => edit('reviewer_efforts', toggle(policy.reviewer_efforts, value))} />{value}</label>)}</div></fieldset>
+    <label className="authorize full"><input type="checkbox" checked={policy.checkpoints}
+      onChange={e => edit('checkpoints', e.target.checked)} />Allow approved local checkpoints on the session branch.</label>
+    <label className="authorize full"><input type="checkbox" checked={policy.disposable_confirmed}
+      onChange={e => edit('disposable_confirmed', e.target.checked)} />Confirm this is a disposable project with no sensitive data.</label>
+  </div></Panel>
 }
 
 export function SettingsPage() {

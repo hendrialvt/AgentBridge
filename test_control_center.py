@@ -55,9 +55,9 @@ class ControlCenterTests(unittest.TestCase):
         data = {"mode": "discuss", "assignment": "Improve queue defaults.", "dry_run": True} | overrides
         return self.client.post("/api/runs", json=data, headers=MUTATION)
 
-    def create_project(self):
-        target = self.root / "fixture"
-        target.mkdir()
+    def create_project(self, disposable=False):
+        target = (self.root / "disposable-projects" if disposable else self.root) / "fixture"
+        target.mkdir(parents=True)
         git = Git(find_git())
         git.run(target, "init", "-b", "main")
         (target / "queue_demo.py").write_bytes(b"value = 0\n")
@@ -257,4 +257,38 @@ class ControlCenterTests(unittest.TestCase):
         self.assertIsNone(restarted.active())
         self.assertEqual(restarted.state(run_id)["status"], "finished")
         self.assertEqual(restarted.state(run_id)["outcome"], "dry_run")
+        restarted.launch.assert_not_called()
+
+    def test_autonomous_preview_and_fail_closed_live_boundary(self):
+        self.sign_in()
+        _, _, data = self.create_project(disposable=True)
+        self.assertEqual(self.client.put("/api/projects/fixture", json=data, headers=MUTATION).status_code, 200)
+        options = {"mode": "autonomous", "project": "fixture", "criteria": ["Keep the queue API."],
+                   "policy": {"checkpoints": True, "disposable_confirmed": True}}
+        with patch("control_center.server.has_autonomous_isolation", return_value=False):
+            self.assertFalse(self.client.get("/api/autonomous").json()["available"])
+            self.assertEqual(self.submit(**options, dry_run=False, authorized=True).status_code, 400)
+            self.launch.assert_not_called()
+        job = self.submit(**options)
+        self.assertEqual(job.status_code, 202)
+        run_id = job.json()["id"]
+        run_worker(self.root, run_id)
+        details = self.client.get("/api/runs/" + run_id).json()
+        self.assertEqual(details["result"]["outcome"], "dry_run")
+        self.assertIsNone(details["session"]["plan"])
+        self.assertEqual(details["session"]["remaining_invocations"], 12)
+        self.agy.assert_not_called()
+        self.codex.assert_not_called()
+
+    def test_abandoned_autonomous_invocation_is_recorded_as_uncertain(self):
+        job = self.manager.start({"mode": "autonomous", "dry_run": False, "authorized": True})
+        history = History(self.root / "runs", job["id"])
+        history.write("session.json", {"calls": [{"status": "started", "task": "persist"}],
+                                       "tasks": {"persist": {"status": "running"}}, "current_task": "persist"})
+        restarted = ExecutionManager(self.root, Mock())
+        self.assertIsNone(restarted.active())
+        self.assertEqual(restarted.state(job["id"])["status"], "interrupted")
+        saved = read_json(history.path / "session.json")
+        self.assertEqual(saved["calls"][0]["status"], "uncertain")
+        self.assertEqual(saved["tasks"]["persist"]["status"], "uncertain")
         restarted.launch.assert_not_called()

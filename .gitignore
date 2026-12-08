@@ -1,6 +1,7 @@
 /runs/
 /worktrees/
 /demo-project/
+/disposable-projects/
 __pycache__/
 *.py[cod]
 /.venv/

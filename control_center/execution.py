@@ -10,6 +10,8 @@ from uuid import uuid4
 
 from agentbridge import Config, History, ROOT, utc_now, workflow
 from bridge_adapters import CANCEL_REQUESTED, child_env
+from bridge_autonomous import AutonomousSession, ISOLATION_MESSAGE, prepare_autonomous
+from bridge_isolation import has_autonomous_isolation
 from bridge_lock import Lease
 from bridge_projects import EngineeringRun, Git, Project, ProjectError, find_git, safe_path
 from control_center.storage import Projects, RUN_ID, RunHistory, read_json, write_json
@@ -49,18 +51,33 @@ class ExecutionManager:
 
     def recover_state(self, state):
         history = RunHistory(self.root)
+        run = None
         try:
             run = history.locate(state["id"])
             result = history.optional(run, "result.json", {})
         except KeyError:
             result = {}
-        if result.get("outcome") in {"approved", "blocked", "dry_run", "invocation_limit", "audit_findings", "error"}:
+        timely = not state.get("resumed_at") or result.get("finished_at", "") >= state["resumed_at"]
+        if timely and result.get("outcome") in {"approved", "blocked", "dry_run", "invocation_limit", "audit_findings", "error", "objective_completed"}:
             error = result.get("error") or {}
             state.update(status="cancelled" if error.get("kind") == "cancelled" else "finished",
                          outcome=result["outcome"], ended=utc_now())
         else:
             state.update(status="interrupted", ended=utc_now(),
                          message="The worker stopped before recording a final outcome.")
+            if state["mode"] == "autonomous" and run is not None:
+                journal = history.optional(run, "session.json", {})
+                uncertain = set()
+                for call in journal.get("calls", []):
+                    if call["status"] == "started":
+                        call["status"] = "uncertain"
+                        uncertain.add(call["task"])
+                if uncertain:
+                    for task in uncertain - {None}:
+                        journal["tasks"][task].update(status="uncertain", reason="worker_interrupted")
+                    journal["current_task"] = None
+                    write_json(run / "session.json", journal)
+                    History(run.parent, run.name, reuse=True).event("worker_interrupted")
         return state
 
     def state(self, run_id):
@@ -136,6 +153,39 @@ class ExecutionManager:
             marker.touch()
             return state | {"status": "cancelling"}
 
+    def resume(self, run_id):
+        if not has_autonomous_isolation():
+            raise ProjectError("isolation_unavailable", ISOLATION_MESSAGE)
+        with self.lock:
+            if self.active() or self.engine_busy():
+                raise BusyError("An AgentBridge run is already active.")
+            state = self.state(run_id)
+            if not state or state["mode"] != "autonomous" or state["status"] not in ("cancelled", "interrupted"):
+                raise BusyError("Only an interrupted or cancelled autonomous session can resume.")
+            folder = job_path(self.root, run_id)
+            request = read_json(folder / "request.json")
+            if not request or request["dry_run"] or request["authorized"] is not True:
+                raise BusyError("This session has no authorized work to resume.")
+            logged = RunHistory(self.root)
+            journal = logged.artifact(logged.locate(run_id), "session.json")
+            if not journal["plan"] or not journal["checkpoint"] or any(
+                call["purpose"] == "assessment" for call in journal["calls"]
+            ):
+                raise BusyError("This session has no safe checkpoint or the final assessment was already attempted.")
+            marker = folder / "cancel.request"
+            safe_path(marker)
+            marker.unlink(missing_ok=True)
+            queued = {key: value for key, value in state.items() if key not in ("ended", "outcome", "message")}
+            queued.update(status="queued", resume_requested=True, resumed_at=utc_now())
+            write_json(folder / "state.json", queued)
+            write_json(self.private / "active.json", {"id": run_id})
+            try:
+                self.pending[run_id] = self.launch(self.root, run_id)
+            except OSError:
+                write_json(folder / "state.json", state)
+                raise
+            return queued
+
 
 def run_worker(root, run_id):
     folder = job_path(root, run_id)
@@ -161,7 +211,8 @@ def run_worker(root, run_id):
                 history_root, worktree_root = Projects(root).locations(payload["settings"])
                 config = Config(**payload["config"])
                 config.validate()
-                history = History(history_root, run_id)
+                resume = state.get("resume_requested", False)
+                history = History(history_root, run_id, reuse=resume)
                 engineering = None
                 if payload.get("project_config") is not None:
                     project = Projects(root).validate(payload["project"], payload["project_config"],
@@ -169,8 +220,15 @@ def run_worker(root, run_id):
                                                       engine=payload["settings"]["engine"])
                     engineering = EngineeringRun(project, payload["mode"], Git(find_git()), history,
                                                  worktree_root, payload.get("base_ref"))
-                result = workflow(payload["assignment"], config, history, dry_run=payload["dry_run"],
-                                  engineering=engineering, review_profile=payload["review_profile"])
+                if payload["mode"] == "autonomous":
+                    policy = prepare_autonomous(root, engineering.project, payload["assignment"], payload["criteria"],
+                                                payload["policy"])
+                    session = AutonomousSession(root, engineering, config, payload["assignment"], payload["criteria"],
+                                                policy)
+                    result = session.run(dry_run=payload["dry_run"], resume=resume)
+                else:
+                    result = workflow(payload["assignment"], config, history, dry_run=payload["dry_run"],
+                                      engineering=engineering, review_profile=payload["review_profile"])
                 error = result.get("error") or {}
                 state.update(status="cancelled" if error.get("kind") == "cancelled" else "finished",
                              outcome=result["outcome"])
