@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agentbridge import History, ROOT, config_from, main, workflow
+from bridge_adapters import AntigravityAdapter
 
 
 FINDING = {
@@ -136,9 +137,53 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.popen.call_count, 2)
 
     def test_malformed_antigravity_output(self):
-        outcome = self.run_workflow(process(b"not JSON"), cycles=2)
-        self.assertEqual(outcome["error"]["kind"], "malformed_output")
+        outcome = self.run_workflow(
+            process(b'{"response":"fixture-private-stdout"', b"API_KEY=fixture-private-stderr"), cycles=2,
+        )
+        self.assertEqual(outcome["error"], {
+            "kind": "malformed_output", "message": "CLI stdout contains invalid JSON.",
+        })
+        self.assertEqual(self.history_json("01-antigravity.json")["error"], outcome["error"])
+        for output in (self.terminal.getvalue(), (self.history.path / "events.jsonl").read_text()):
+            self.assertIn("CLI stdout contains invalid JSON.", output)
+            self.assertNotIn("fixture-private-", output)
         self.assertEqual(self.popen.call_count, 1)
+
+    def test_accept_edits_success_without_final_text_remains_malformed(self):
+        # The failed run retained a session ID and usage, but its raw JSON was not saved.
+        # Replay each possible response field state behind that recorded validation failure.
+        envelope = {
+            "status": "SUCCESS", "sessionId": "sanitized-session",
+            "usage": {"input_tokens": 14581, "output_tokens": 573, "total_tokens": 15154},
+        }
+        cases = (
+            ({}, "omitted the response field."),
+            ({"response": None}, "the response field is null."),
+            ({"response": {"text": "fixture-private-value"}}, "the response field is not a string."),
+            ({"response": " \r\n"}, "the response field is blank."),
+        )
+        adapter = AntigravityAdapter(self.config, ROOT, implement=True)
+        for fields, message in cases:
+            with self.subTest(condition=message):
+                self.popen.reset_mock()
+                self.popen.return_value = process(json.dumps(envelope | fields).encode())
+                result = adapter.run("Implement a change.")
+                self.assertEqual(result.error, {
+                    "kind": "malformed_output", "message": f"Antigravity reported SUCCESS but {message}",
+                })
+                self.assertEqual(result.session_id, "sanitized-session")
+                self.assertEqual(result.usage["total_tokens"], 15154)
+                self.assertIsNone(result.text)
+                self.assertEqual(result.exit_code, 0)
+                self.popen.assert_called_once()
+                self.assertIn("accept-edits", self.popen.call_args.args[0])
+
+    def test_antigravity_provider_error_overrides_success_envelope(self):
+        payload = json.loads(agy()) | {"error": {"message": "429 usage limit"}}
+        outcome = self.run_workflow(process(json.dumps(payload).encode()), cycles=2)
+        self.assertEqual(outcome["error"]["kind"], "quota_exhausted")
+        self.assertIsNone(outcome["final_verdict"])
+        self.popen.assert_called_once()
 
     def test_malformed_codex_stream_cannot_approve(self):
         outcome = self.run_workflow(process(agy()), process(codex() + b"\ntruncated"))

@@ -45,6 +45,10 @@ class Response:
                 self.usage[name] = value
 
 
+class OutputFormatError(ValueError):
+    """A validation error with a fixed, safe-to-report message."""
+
+
 def failure_kind(diagnostic):
     if re.search(r"\b(429|resource_exhausted|rate_limit_exceeded|insufficient_quota)\b|"
                  r"\b(rate limit|usage limit|quota|capacity limit)\b", diagnostic, re.I):
@@ -134,11 +138,19 @@ def invoke(command, cwd, timeout, parser, stdin=None):
             diagnostic += "\n" + failure
             if result.error is None:
                 result.fail(failure_kind(diagnostic), "The CLI reported an unsuccessful response.")
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError) as exc:
         if result.error is None and result.exit_code == 0:
             kind = failure_kind(diagnostic)
             if kind == "execution_failed":
-                result.fail("malformed_output", "The CLI did not return a valid structured response.")
+                if isinstance(exc, OutputFormatError):
+                    message = str(exc)
+                elif isinstance(exc, UnicodeDecodeError):
+                    message = "CLI stdout is not valid UTF-8."
+                elif isinstance(exc, json.JSONDecodeError):
+                    message = "CLI stdout contains invalid JSON."
+                else:
+                    message = "CLI stdout could not be parsed as structured output."
+                result.fail("malformed_output", message)
             else:
                 result.fail(kind, "The CLI reported an authentication or usage error.")
     if result.error is None and result.exit_code != 0:
@@ -148,19 +160,29 @@ def invoke(command, cwd, timeout, parser, stdin=None):
 
 def parse_antigravity(stdout, result):
     data = json.loads(stdout)
-    if not isinstance(data, dict) or not isinstance(data.get("status"), str):
-        raise ValueError("Missing Antigravity status")
+    if not isinstance(data, dict):
+        raise OutputFormatError("Antigravity stdout must contain a JSON object.")
+    if "status" not in data:
+        raise OutputFormatError("Antigravity JSON is missing the status field.")
+    if not isinstance(data["status"], str) or not data["status"].strip():
+        raise OutputFormatError("Antigravity JSON status must be a non-blank string.")
     result.capture_usage(data.get("usage"))
     for key in ("session_id", "sessionId", "conversation_id", "conversationId"):
         if isinstance(data.get(key), str):
             result.session_id = data[key]
             break
-    if data["status"] != "SUCCESS":
+    if data["status"] != "SUCCESS" or data.get("error"):
         diagnostic = {key: data[key] for key in ("status", "error", "message", "response") if key in data}
         return json.dumps(diagnostic)
-    response = data.get("response")
-    if not isinstance(response, str) or not response.strip():
-        raise ValueError("Missing Antigravity response")
+    if "response" not in data:
+        raise OutputFormatError("Antigravity reported SUCCESS but omitted the response field.")
+    response = data["response"]
+    if response is None:
+        raise OutputFormatError("Antigravity reported SUCCESS but the response field is null.")
+    if not isinstance(response, str):
+        raise OutputFormatError("Antigravity reported SUCCESS but the response field is not a string.")
+    if not response.strip():
+        raise OutputFormatError("Antigravity reported SUCCESS but the response field is blank.")
     result.text = response
     return None
 
