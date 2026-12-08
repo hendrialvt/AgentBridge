@@ -169,16 +169,35 @@ def find_git(explicit=None):
 class Git:
     def __init__(self, executable):
         self.executable = str(executable)
+        self.autocrlf = {}
         self.env = child_env() | {
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
             "GIT_LITERAL_PATHSPECS": "1",
         }
 
+    def read_autocrlf(self, root):
+        # Reuse checkout normalization without enabling other system or user Git settings.
+        result, stdout, _ = run_process(
+            [self.executable, "config", "--null", "--type=bool-or-str", "--get", "core.autocrlf"],
+            root, 120, env=child_env() | {"GIT_TERMINAL_PROMPT": "0"},
+        )
+        if result.error:
+            raise ProjectError(result.error["kind"], "Git could not read the checkout's line-ending setting.")
+        if result.exit_code == 1 and not stdout:
+            return None
+        setting = stdout.lower()
+        require(result.exit_code == 0 and setting in (b"true\0", b"false\0", b"input\0"),
+                "unsafe_git_configuration", "Git reported an invalid core.autocrlf setting.")
+        return setting[:-1].decode("ascii")
+
     def run(self, cwd, *args, codes=(0,)):
+        autocrlf = self.autocrlf.get(cwd)
+        normalization = ["-c", f"core.autocrlf={autocrlf}"] if autocrlf is not None else []
         result, stdout, _ = run_process([
             self.executable, "--no-optional-locks", "-c", "core.hooksPath=/dev/null",
             "-c", "core.fsmonitor=false", "-c", "core.quotePath=true",
-            "-c", "core.ignoreStat=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args,
+            "-c", "core.ignoreStat=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+            *normalization, *args,
         ], cwd, 120, env=self.env)
         if result.error:
             raise ProjectError(result.error["kind"], f"Git {args[0]} did not complete.")
@@ -204,6 +223,8 @@ class Git:
         # Local filters can execute external commands when Git reads or checks out source.
         require(not self.run(root, "config", "--name-only", "--get-regexp", r"^filter\.", codes=(0, 1)),
                 "unsafe_git_configuration", "This repository defines Git filters. Use a disposable repository without filters.")
+        if root not in self.autocrlf:
+            self.autocrlf[root] = self.read_autocrlf(root)
         return common
 
     def check_index(self, root):

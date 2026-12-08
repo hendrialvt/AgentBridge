@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -33,7 +34,7 @@ class ProjectTests(unittest.TestCase):
         self.git.run(self.target, "init", "-b", "main")
         (self.target / "src").mkdir()
         self.source = self.target / "src" / "queue.py"
-        self.source.write_text("durable = False\n", encoding="utf-8")
+        self.source.write_bytes(b"durable = False\n")
         (self.target / "README.md").write_text("Disposable fixture\n", encoding="utf-8")
         (self.target / ".gitignore").write_text("*.cache\n", encoding="utf-8")
         self.git.run(self.target, "add", "--", ".")
@@ -92,6 +93,34 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(outcome["error"]["kind"], "dirty_repository")
         self.assertFalse((self.temp / "worktrees").exists())
         self.agy.assert_not_called()
+
+    def test_dry_run_respects_inherited_autocrlf_on_cold_index(self):
+        home = self.temp / "git-home"
+        home.mkdir()
+        (home / ".gitconfig").write_text("[core]\n    autocrlf = true\n", encoding="utf-8")
+        self.source.write_bytes(b"durable = False\r\n")
+        # Reload the fixture's index without cached working-tree stat data.
+        self.git.run(self.target, "read-tree", "--empty")
+        self.git.run(self.target, "read-tree", "HEAD")
+        with patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(home)}):
+            manual = subprocess.run(
+                [self.git.executable, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+                 "--untracked-files=all", "--no-renames"],
+                cwd=self.target, env=self.git.env | {
+                    "HOME": str(home), "XDG_CONFIG_HOME": str(home), "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"),
+                }, capture_output=True, check=True,
+            )
+            self.assertEqual(manual.stdout, b"")
+            self.assertEqual(self.run_project(dry_run=True)["outcome"], "dry_run")
+
+            self.source.write_bytes(b"durable = True\r\n")
+            history = History(self.temp / "history")
+            engineering = self.engineering(history=history)
+            dirty = workflow("Check dirty CRLF checkout.", self.config, history,
+                             dry_run=True, engineering=engineering)
+            self.assertEqual(dirty["error"]["kind"], "dirty_repository")
+            self.agy.assert_not_called()
+            self.codex.assert_not_called()
 
     def test_develop_verifies_and_reviews_actual_diff_without_merging(self):
         outcome = self.run_project()
