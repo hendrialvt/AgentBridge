@@ -1,0 +1,9 @@
+{
+  "antigravity_executable": "%LOCALAPPDATA%/agy/bin/agy.exe",
+  "codex_executable": "%LOCALAPPDATA%/Programs/OpenAI/Codex/bin/codex.exe",
+  "antigravity_model": "gemini-4-hydrogen-medium",
+  "codex_model": "gpt-6.2-sol",
+  "codex_reasoning_effort": "medium",
+  "max_review_cycles": 1,
+  "timeout_seconds": 300
+}

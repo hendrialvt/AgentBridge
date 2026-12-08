@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "summary", "findings"],
+  "properties": {
+    "verdict": {"type": "string", "enum": ["APPROVE", "REVISION_REQUIRED", "BLOCKED"]},
+    "summary": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "blocking", "description", "recommended_correction"],
+        "properties": {
+          "severity": {"type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"]},
+          "blocking": {"type": "boolean"},
+          "description": {"type": "string"},
+          "recommended_correction": {"type": "string"}
+        }
+      }
+    }
+  }
+}

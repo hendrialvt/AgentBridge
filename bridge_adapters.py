@@ -1,0 +1,216 @@
+"""Subprocess transport and structured output parsing for the two local CLIs."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from dataclasses import dataclass, field
+from time import monotonic
+
+
+TOKEN_FIELDS = (
+    "input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens",
+    "total_tokens",
+)
+API_ENV = {
+    "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "AZURE_OPENAI_API_KEY",
+    "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_GENAI_USE_VERTEXAI", "ANTIGRAVITY_API_KEY",
+}
+
+
+@dataclass
+class Response:
+    exit_code: int | None = None
+    duration_seconds: float = 0
+    session_id: str | None = None
+    usage: dict = field(default_factory=lambda: dict.fromkeys(TOKEN_FIELDS))
+    text: str | None = None
+    error: dict | None = None
+
+    def fail(self, kind, message):
+        self.error = {"kind": kind, "message": message}
+
+    def capture_usage(self, usage):
+        if not isinstance(usage, dict):
+            return
+        for name in TOKEN_FIELDS:
+            value = usage.get(name)
+            if type(value) is int and value >= 0:
+                self.usage[name] = value
+
+
+def failure_kind(diagnostic):
+    if re.search(r"\b(429|resource_exhausted|rate_limit_exceeded|insufficient_quota)\b|"
+                 r"\b(rate limit|usage limit|quota|capacity limit)\b", diagnostic, re.I):
+        return "quota_exhausted"
+    if re.search(r"\b(401|403|unauthenticated|unauthorized|permission_denied|invalid_api_key)\b|"
+                 r"\b(sign in|log in|login required|authentication|invalid credential)\b",
+                 diagnostic, re.I):
+        return "authentication_failed"
+    return "execution_failed"
+
+
+def stop_process(process):
+    """Attempt to stop the Windows process tree, with a direct-child fallback."""
+    if os.name == "nt":
+        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/taskkill.exe"
+        try:
+            subprocess.run(
+                [str(taskkill), "/pid", str(process.pid), "/t", "/f"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5, check=False, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+    try:
+        return process.communicate(timeout=5)
+    except subprocess.TimeoutExpired as exc:
+        # A surviving descendant may still hold a pipe open.
+        return exc.output or b"", exc.stderr or b""
+    except OSError:
+        return b"", b""
+
+
+def invoke(command, cwd, timeout, parser, stdin=None):
+    result = Response()
+    started = monotonic()
+    process = None
+    stdout = stderr = b""
+    try:
+        env = {key: value for key, value in os.environ.items() if key.upper() not in API_ENV}
+        process = subprocess.Popen(
+            command, cwd=cwd, env=env, shell=False,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+        )
+        stdout, stderr = process.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        result.fail("timeout", f"The CLI exceeded its {timeout:g}-second timeout.")
+        stdout, stderr = stop_process(process)
+    except KeyboardInterrupt:
+        result.fail("cancelled", "The owner cancelled the request.")
+        if process is not None:
+            stdout, stderr = stop_process(process)
+    except (OSError, ValueError):
+        result.fail("execution_failed", "The CLI could not be started or its pipes failed.")
+        if process is not None:
+            stdout, stderr = stop_process(process)
+    finally:
+        result.duration_seconds = round(monotonic() - started, 3)
+        if process is not None:
+            result.exit_code = process.poll()
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+    diagnostic = stderr.decode("utf-8", errors="replace")
+    try:
+        failure = parser(stdout.decode("utf-8-sig"), result)
+        if failure is not None:
+            diagnostic += "\n" + failure
+            if result.error is None:
+                result.fail(failure_kind(diagnostic), "The CLI reported an unsuccessful response.")
+    except (ValueError, RecursionError):
+        if result.error is None and result.exit_code == 0:
+            kind = failure_kind(diagnostic)
+            if kind == "execution_failed":
+                result.fail("malformed_output", "The CLI did not return a valid structured response.")
+            else:
+                result.fail(kind, "The CLI reported an authentication or usage error.")
+    if result.error is None and result.exit_code != 0:
+        result.fail(failure_kind(diagnostic), "The CLI reported failure. See its exit code in the run history.")
+    return result
+
+
+def parse_antigravity(stdout, result):
+    data = json.loads(stdout)
+    if not isinstance(data, dict) or not isinstance(data.get("status"), str):
+        raise ValueError("Missing Antigravity status")
+    result.capture_usage(data.get("usage"))
+    for key in ("session_id", "sessionId", "conversation_id", "conversationId"):
+        if isinstance(data.get(key), str):
+            result.session_id = data[key]
+            break
+    if data["status"] != "SUCCESS":
+        diagnostic = {key: data[key] for key in ("status", "error", "message", "response") if key in data}
+        return json.dumps(diagnostic)
+    response = data.get("response")
+    if not isinstance(response, str) or not response.strip():
+        raise ValueError("Missing Antigravity response")
+    result.text = response
+    return None
+
+
+def parse_codex(stdout, result):
+    errors = []
+    completed = False
+    for line in stdout.split("\n"):
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            raise ValueError("Invalid Codex event")
+        kind = event["type"]
+        if kind == "thread.started" and isinstance(event.get("thread_id"), str):
+            result.session_id = event["thread_id"]
+        elif kind in ("turn.failed", "error"):
+            errors.append(line)
+        elif kind == "turn.completed":
+            if completed:
+                raise ValueError("Multiple completed turns")
+            completed = True
+            result.capture_usage(event.get("usage"))
+        elif kind == "item.completed":
+            item = event.get("item")
+            if not isinstance(item, dict):
+                raise ValueError("Invalid completed item")
+            if item.get("type") == "agent_message":
+                if completed or not isinstance(item.get("text"), str):
+                    raise ValueError("Invalid Codex agent message")
+                result.text = item["text"]
+    if errors:
+        return "\n".join(errors)
+    if not completed or not result.text:
+        raise ValueError("Missing Codex completion")
+    return None
+
+
+class AntigravityAdapter:
+    def __init__(self, config, root):
+        self.config = config
+        self.root = root
+
+    def run(self, prompt):
+        command = [
+            self.config.antigravity_executable, "--model", self.config.antigravity_model,
+            "--mode", "plan", "--sandbox", "--disable-slash-commands", "--output-format", "json",
+            "--print=" + prompt,
+        ]
+        return invoke(command, self.root, self.config.timeout_seconds, parse_antigravity)
+
+
+class CodexAdapter:
+    def __init__(self, config, root):
+        self.config = config
+        self.root = root
+
+    def run(self, prompt):
+        command = [
+            self.config.codex_executable, "exec", "--ignore-user-config", "--ephemeral",
+            "--sandbox", "read-only", "--json", "--color", "never",
+            "--model", self.config.codex_model,
+            "-c", 'approval_policy="never"',
+            "-c", 'forced_login_method="chatgpt"',
+            "-c", f'model_reasoning_effort="{self.config.codex_reasoning_effort}"',
+            "--disable", "hooks", "--disable", "plugins", "--disable", "multi_agent",
+            "--output-schema", str(self.root / "review.schema.json"), "-",
+        ]
+        return invoke(command, self.root, self.config.timeout_seconds, parse_codex, prompt.encode("utf-8"))
