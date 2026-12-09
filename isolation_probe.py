@@ -64,6 +64,7 @@ class Windows:
         kernel = C.WinDLL("kernel32", use_last_error=True)
         advapi = C.WinDLL("advapi32", use_last_error=True)
         userenv = C.WinDLL("userenv", use_last_error=True)
+        ole = C.WinDLL("ole32", use_last_error=True)
         ptr = C.c_void_p
         handle = W.HANDLE
         dword = W.DWORD
@@ -91,6 +92,9 @@ class Windows:
             (userenv, "CreateAppContainerProfile", C.c_long,
              [string, string, string, ptr, dword, C.POINTER(ptr)]),
             (userenv, "DeleteAppContainerProfile", C.c_long, [string]),
+            (userenv, "DeriveAppContainerSidFromAppContainerName", C.c_long, [string, C.POINTER(ptr)]),
+            (userenv, "GetAppContainerFolderPath", C.c_long, [string, C.POINTER(W.LPWSTR)]),
+            (ole, "CoTaskMemFree", None, [ptr]),
         )
         for library, name, result, arguments in signatures:
             function = getattr(library, name)
@@ -105,7 +109,7 @@ class Windows:
         finally:
             self.LocalFree(C.cast(label, C.c_void_p))
 
-    def start_probe(self, python, script, root, sid, job, internet):
+    def start_isolated(self, command, cwd, environment, sid, job, *, internet=False, console=False):
         size = C.c_size_t()
         self.InitializeProcThreadAttributeList(None, 2, 0, C.byref(size))
         attributes = C.create_string_buffer(size.value)
@@ -126,26 +130,28 @@ class Windows:
             startup.startup.size = C.sizeof(startup)
             startup.attributes = C.cast(attributes, C.c_void_p)
             info = ProcessInfo()
-            args = C.create_unicode_buffer(subprocess.list2cmdline(
-                [str(python), "-B", str(script), "--worker"]))
-            scratch = str(root / "authorized")
-            windows = os.environ["SystemRoot"]
-            environment = {"SystemRoot": windows, "WINDIR": windows, "TEMP": scratch, "TMP": scratch,
-                           "USERPROFILE": scratch, "APPDATA": scratch, "LOCALAPPDATA": scratch,
-                           "HOME": scratch, "CODEX_HOME": str(Path(scratch) / "codex-home"),
-                           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-                           "PATH": str(Path(windows) / "System32")}
+            args = C.create_unicode_buffer(subprocess.list2cmdline(command))
             block = C.create_unicode_buffer("\0".join(
                 f"{k}={v}" for k, v in sorted(environment.items(), key=lambda kv: kv[0].upper())) + "\0")
-            flags = 0x00080000 | 0x00000400 | subprocess.CREATE_NO_WINDOW
-            wincheck(self.CreateProcessW(str(python), args, None, None, False, flags, block,
-                                         scratch, C.byref(startup), C.byref(info)))
+            flags = 0x00080000 | 0x00000400 | (subprocess.CREATE_NEW_CONSOLE if console else subprocess.CREATE_NO_WINDOW)
+            wincheck(self.CreateProcessW(command[0], args, None, None, False, flags, block,
+                                         str(cwd), C.byref(startup), C.byref(info)))
             self.CloseHandle(info.thread)
             return info.process
         finally:
             self.DeleteProcThreadAttributeList(attributes)
             if internet_sid:
                 self.LocalFree(internet_sid)
+
+    def create_job(self):
+        job = wincheck(self.CreateJobObjectW(None, None))
+        limits = JobLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not self.SetInformationJobObject(job, 9, C.byref(limits), C.sizeof(limits)):
+            error = C.WinError(C.get_last_error())
+            self.CloseHandle(job)
+            raise error
+        return job
 
     def assert_running_in_job(self, process, job):
         member = W.BOOL()
@@ -168,6 +174,13 @@ def wincheck(result):
 def icacls(path, *options):
     command = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
     subprocess.run([str(command), str(path), *options], check=True, capture_output=True)
+
+
+def isolated_environment(home, scratch):
+    windows = os.environ["SystemRoot"]
+    return {"SystemRoot": windows, "WINDIR": windows, "TEMP": str(scratch), "TMP": str(scratch),
+            "HOME": str(home), "USERPROFILE": str(home), "APPDATA": str(home), "LOCALAPPDATA": str(home),
+            "PATH": str(Path(windows) / "System32")}
 
 
 def stage_runtime(root):
@@ -490,13 +503,15 @@ def exercise(windows, root, python, script, sid, options, listener):
     icacls(authorized, "/grant", f"*{package}:(OI)(CI)(M)")
     icacls(authorized, "/setintegritylevel", "(OI)(CI)L")
 
-    job = wincheck(windows.CreateJobObjectW(None, None))
+    job = windows.create_job()
     handles = []
     try:
-        limits = JobLimits()
-        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        wincheck(windows.SetInformationJobObject(job, 9, C.byref(limits), C.sizeof(limits)))
-        process = windows.start_probe(python, script, root, sid, job, options.internet_client)
+        env = isolated_environment(authorized, authorized) | {
+            "CODEX_HOME": str(authorized / "codex-home"), "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        process = windows.start_isolated([str(python), "-B", str(script), "--worker"], authorized,
+                                         env, sid, job, internet=options.internet_client)
         handles.append(process)
         reports = wait_for_reports(windows, process, authorized)
         child = wincheck(windows.OpenProcess(0x00101000, False, reports[0]["child_pid"]))

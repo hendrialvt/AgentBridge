@@ -28,7 +28,8 @@ def isolation_readiness():
         return {"available": False, "code": "isolated_worker_unavailable",
                 "message": "This desktop dashboard has no isolated worker. The disposable probe verified "
                            "snapshot editing with host-managed Git. Live AUTONOMOUS still requires "
-                           "verified sign-in for both Antigravity and Codex inside the isolated runtime. "
+                           "verified sign-in in both dedicated provider profiles. "
+                           "Use isolation_auth.py to check Antigravity and Codex status. "
                            "You can still run a dry run."}
     if not _allows_autonomous(token):
         return {"available": False, "code": "capabilities_rejected",

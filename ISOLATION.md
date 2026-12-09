@@ -40,13 +40,38 @@ Tested on Windows build `26300.9974` with CPython `3.12.10`, Git for Windows `2.
 - For `git init`, Git for Windows' files ref backend tries to create the leading directories for the absolute `.git/HEAD` path before locking the ref. That helper runs `stat` on each prefix and attempts creation on a failed lookup. The AppContainer could inspect the authorized fixture but received Windows error 5 for protected ancestors, including the host temp directory. The reported failure is in the leading-directory check, before the ref lock. Subsequent `commit` and `status` in the partially initialized repository entered upward repository discovery and failed its filesystem-boundary `stat` on the temp directory. [Files ref backend](https://github.com/git-for-windows/git/blob/v2.56.0.windows.4/refs/files-backend.c) · [Path checks](https://github.com/git-for-windows/git/blob/v2.56.0.windows.4/path.c) · [Repository discovery](https://github.com/git-for-windows/git/blob/v2.56.0.windows.4/setup.c)
 - A preinitialized local repository confirmed that Git could read `.git/HEAD` and write refs there. Even in that case, `git worktree add` failed its leading-directory check for the new checkout's absolute `.git` path. For an existing linked checkout with metadata outside the fixture, reading the `.git` pointer succeeded but inspecting its target returned Windows error 5. Git then rejected the pointer's repository. No ancestor ACLs were changed. [Worktree implementation](https://github.com/git-for-windows/git/blob/v2.56.0.windows.4/builtin/worktree.c) · [Git worktree details](https://git-scm.com/docs/git-worktree#_details)
 
-### Account and deployment options
+### Sign in to the dedicated provider profiles
 
-Codex device authorization supports a scoped `CODEX_HOME` with file-based storage where account policy permits it. A real sign-in still requires account-holder approval in a browser. Google documents local keyring sign-in and a manual browser/code flow for a real SSH session. Neither established a headless Google-account sign-in for the local AppContainer in this test. Google Cloud ADC is a separate policy and account decision. The probe used empty per-tool configuration directories and did not request existing credentials. Keep any eventual CLI state inaccessible to project verifiers and other untrusted subprocesses. [Codex authentication](https://learn.chatgpt.com/docs/auth?surface=cli) · [Antigravity authentication](https://antigravity.google/docs/install/?tab=cli)
+Run these from an interactive PowerShell at the AgentBridge checkout with both standalone CLIs on PATH. Use the new private console and a browser you control. Keep login prompts and authorization codes out of command transcripts and chat.
 
-An approved dedicated Windows VM is simpler for evaluating ordinary vendor sign-in and Git under a separate Windows account. Use disposable project copies and keep host filesystem, credential and clipboard sharing disabled. A persistent VM can retain dedicated account state across tests. Running inside a VM alone does not satisfy AgentBridge's current AppContainer gate. Treat a VM-only production boundary as a separate design and policy decision. No VM or machine security settings were changed. [Windows Sandbox isolation and sharing](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)
+1. In ChatGPT security settings, enable device code login if your account permits it. For a managed ChatGPT workspace, use the approved workspace setting. Run the Codex command below, open the URL shown in the private console, and approve the displayed device code using the subscription account. [Codex device authorization](https://learn.chatgpt.com/docs/auth?surface=cli#login-on-headless-devices)
 
-All 62 Python regression tests and all 4 frontend tests passed. TypeScript checking and the production build passed. A localhost application smoke test served the built page, returned the blocked readiness state, and rejected a live submission before creating a job.
+   ```powershell
+   .\.venv-web\Scripts\python.exe -B .\isolation_auth.py codex login
+   ```
+
+2. Run the Antigravity command below. The installed CLI 1.5.27 supports `agy acp --login` for terminal sign-in. Open the CLI's Google authorization URL in your browser, sign in with the subscription account, and paste the resulting code into the private console. This uses ACP for sign-in only and exits without opening an agent session. [Antigravity terminal sign-in](https://antigravity.google/docs/ide/extensions/acp/)
+
+   ```powershell
+   .\.venv-web\Scripts\python.exe -B .\isolation_auth.py antigravity login
+   ```
+
+3. After both commands finish, open a new PowerShell and run separate status checks for persisted sign-in.
+
+   ```powershell
+   .\.venv-web\Scripts\python.exe -B .\isolation_auth.py codex status
+   .\.venv-web\Scripts\python.exe -B .\isolation_auth.py antigravity status
+   ```
+
+The helper uses a separate stable Windows AppContainer profile for each provider and stores its state in that profile's local application data. Codex uses a scoped `CODEX_HOME` and file credential storage where policy allows it. Antigravity uses the profile's dedicated home. The login command automatically runs a fresh-process status check after the provider CLI exits. Codex checks for ChatGPT login, and Antigravity requires a successful nonempty model catalog. The two provider workers use different Windows package identities. Login output goes directly to the private console. AgentBridge does not capture it. The helper disables Codex tracing and routes Antigravity's bootstrap log destinations to the null device.
+
+The offline test created a marker in a disposable AppContainer profile through a real Windows console, reopened the profile in a new worker, and verified that another package identity could neither read nor overwrite the marker. Both real provider status commands reported authentication unverified from their fresh profiles. The Antigravity bootstrap reached the browser approval and code-entry instructions in a disposable AppContainer. The Codex feasibility probe previously obtained a device code. Subscription login, token persistence, and Antigravity's authenticated catalog require the account-holder steps above.
+
+If Antigravity's supported terminal flow cannot persist a login or return its catalog under the AppContainer, use an approved dedicated Windows VM to test the ordinary vendor sign-in and Git with a separate Windows account. Keep host filesystem, credential and clipboard sharing disabled. A VM alone does not satisfy AgentBridge's current AppContainer gate. [Windows Sandbox isolation and sharing](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)
+
+Production runtime integration remains gated on verified account persistence for both CLIs. The auth helper cannot start autonomous work. The dashboard remains fail-closed, and no live inference ran.
+
+Verification passed for all 63 offline Python tests, including the new Windows profile test. The filesystem and Job Object probe, all four frontend tests, TypeScript checking, and the production build also passed.
 
 ## Production integration criteria
 
