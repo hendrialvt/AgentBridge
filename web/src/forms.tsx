@@ -172,7 +172,7 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   const profiles = useLoad<Record<string, string>>('/profiles')
   const settings = useLoad<Settings>('/settings')
   const discovered = useLoad<Catalog>('/models')
-  const isolation = useLoad<{ available: boolean; message?: string }>('/autonomous')
+  const isolation = useLoad<{ available: boolean; message: string }>('/autonomous')
   const [catalog, setCatalog] = useState<Catalog>()
   const [refreshing, setRefreshing] = useState(false)
   const [mode, setMode] = useState<Mode>(reuse?.mode || 'discuss')
@@ -277,15 +277,21 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
         <Panel title="Execution">
           <div className="panel-body stack">
             <div className="limit-display"><span>Agent invocation limit</span><strong>{limits}</strong></div>
-            <div className="notice"><ShieldCheck size={17} /><span>{autonomous
-              ? isolation.data?.message || 'The live session includes planning, implementation, review, and final assessment. A dry run generates no plan.'
-              : mode === 'develop'
-              ? 'Changes stay in a Git worktree. Antigravity filesystem confinement is not established.'
-              : 'A dry run validates the setup without calling either agent.'}</span></div>
+            {autonomous
+              ? <div className="notice" role="status"><ShieldCheck size={17} aria-hidden="true" /><span>
+                <strong>{isolation.data?.available ? 'AppContainer token available'
+                  : isolation.data || isolation.error ? 'Live AUTONOMOUS unavailable' : 'Checking isolation'}</strong>
+                <br />{isolation.error ? 'The dashboard could not check isolation readiness. You can still run a dry run.'
+                  : isolation.data?.message || 'Waiting for the local server to check its Windows token.'}
+              </span></div>
+              : <div className="notice"><ShieldCheck size={17} /><span>{mode === 'develop'
+                ? 'Changes stay in a Git worktree. Antigravity filesystem confinement is not established.'
+                : 'A dry run validates the setup without calling either agent.'}</span></div>}
             <label className="authorize"><input type="checkbox" checked={authorized} onChange={e => setAuthorized(e.target.checked)} />
               <span>Authorize live agent calls for this assignment.</span></label>
             <Button disabled={busy || !ready} onClick={() => void submit(true)}><FlaskConical size={16} /> Dry run</Button>
-            <Button tone="primary" disabled={busy || !ready || !authorized || (autonomous && !isolation.data?.available)} onClick={() => void submit(false)}>
+            <Button tone="primary" disabled={busy || !ready || !authorized ||
+              (autonomous && (!isolation.data?.available || Boolean(isolation.error)))} onClick={() => void submit(false)}>
               {busy ? 'Submitting…' : 'Start execution'} <ArrowRight size={16} /></Button>
           </div>
         </Panel>

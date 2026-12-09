@@ -1,4 +1,4 @@
-# AgentBridge v0.4
+# AgentBridge v0.4.1
 
 AgentBridge connects Antigravity and Codex on Windows using Python 3.12 and the standard library. It reads structured Codex verdicts, tracks each provider’s usage, and keeps private run history locally. The original proof of concept remains in `bridge.ps1`.
 
@@ -8,8 +8,8 @@ Install Python 3.12 and Node.js 22.12 or later with npm. The dashboard uses Fast
 
 ```powershell
 Set-Location -LiteralPath 'C:\Users\Dinovaa\Desktop\AgentBridge'
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-web.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-web.ps1
+.\setup-web.ps1
+.\start-web.ps1
 ```
 
 Open [http://127.0.0.1:8765](http://127.0.0.1:8765). On the first start, AgentBridge creates a local access key. In another PowerShell window opened in the repository, read your key and enter it in the dashboard sign-in form.
@@ -20,7 +20,7 @@ Get-Content -LiteralPath .\.agentbridge-web\access-key
 
 Keep that file private. The browser uses an HTTP-only, same-site session cookie, and you must sign in again after restarting the server or when the session expires. The server binds to IPv4 loopback and validates Host and Origin. Keep it on the local machine.
 
-Register a repository on **Projects**, then choose a mode and enter an assignment on **Workspace**. **Dry run** validates local setup without calling either agent. To start a live execution, check the authorization box and select **Start execution**. Existing CLI runs are readable in **History**. Web-started runs can be monitored and cancelled from **Live execution**, including after reopening the tab.
+Register a repository on **Projects**, then choose a mode and enter an assignment on **Workspace**. **Dry run** validates local setup without calling either agent. When a mode is available for live execution, check the authorization box and select **Start execution**. Existing CLI runs are readable in **History**. Web-started runs can be monitored and cancelled from **Live execution**, including after reopening the tab.
 
 The dashboard stores projects in the same ignored `projects.local.json` used by the CLI. Dashboard defaults and job state are under `.agentbridge-web\`. The storage settings accept optional subfolder names inside the ignored `runs\` and `worktrees\` directories. Verification commands must be explicitly configured with native executables and argument arrays. The web API rejects shell executables, direct Git commands, and inline interpreter evaluation. For Python, use a verifier such as `python.exe -B -m unittest` with an absolute executable path instead of the CLI demo’s inline Python command.
 
@@ -36,7 +36,14 @@ Conversation is the default run view. The Plan tab shows Manager recommendations
 
 ### Isolation and recovery
 
-Live AUTONOMOUS requires a disposable target and a Windows AppContainer token with only the allowed capabilities. Normal desktop execution is unavailable in this mode. AgentBridge does not provision an AppContainer, and a live run inside one has not been verified. AppContainer filesystem access depends on Windows permissions granted to its identity. Antigravity’s own filesystem confinement remains unverified. Keep repositories for this mode under `disposable-projects\` or at `demo-project\` and use fixtures without sensitive data. [Microsoft AppContainer isolation documentation](https://learn.microsoft.com/en-us/windows/win32/secauthz/appcontainer-isolation)
+Start the dashboard normally with `.\start-web.ps1`. In **Workspace**, select **AUTONOMOUS** and check isolation readiness under **Execution**. The desktop dashboard can preview autonomous sessions. Live execution and resume require an eligible Windows AppContainer token. The disposable probe verifies the Windows boundary, while Git worktree access and isolated sign-in still block a production worker. See the [Windows isolation feasibility report](ISOLATION.md).
+
+Run the offline boundary probe from the checkout using the Python installed by setup. It creates a temporary per-user AppContainer and disposable fixtures, runs local tests, and prints the effective worker and child tokens. Keep test repositories under `disposable-projects\` or at `demo-project\` and use fixtures without sensitive data.
+
+```powershell
+.\.venv-web\Scripts\python.exe -B .\isolation_probe.py
+.\.venv-web\Scripts\python.exe -B .\isolation_probe.py --check-tools
+```
 
 An interrupted dashboard session can resume only after explicit owner authorization, with its original policy and cumulative allowance. The preserved worktree must still match its recorded checkpoint. Uncertain calls are counted and their tasks are not replayed. Independent pending tasks can continue, while tasks that depend on uncertain work remain blocked. An attempted final assessment is never replayed. Manager recommendations do not create new tasks after plan validation, and path, criterion and command references bound executable scope. Human intent in free-text task descriptions cannot be proven mechanically.
 

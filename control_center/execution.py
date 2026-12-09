@@ -10,8 +10,8 @@ from uuid import uuid4
 
 from agentbridge import Config, History, ROOT, utc_now, workflow
 from bridge_adapters import CANCEL_REQUESTED, child_env
-from bridge_autonomous import AutonomousSession, ISOLATION_MESSAGE, prepare_autonomous
-from bridge_isolation import has_autonomous_isolation
+from bridge_autonomous import AutonomousSession, prepare_autonomous
+from bridge_isolation import isolation_readiness
 from bridge_lock import Lease
 from bridge_projects import EngineeringRun, Git, Project, ProjectError, find_git, safe_path
 from control_center.storage import Projects, RUN_ID, RunHistory, read_json, write_json
@@ -22,6 +22,12 @@ ACTIVE = {"queued", "running", "cancelling"}
 
 class BusyError(ValueError):
     pass
+
+
+def require_autonomous_isolation():
+    status = isolation_readiness()
+    if not status["available"]:
+        raise ProjectError("isolation_unavailable", status["message"])
 
 
 def job_path(root, run_id):
@@ -120,6 +126,8 @@ class ExecutionManager:
     def start(self, payload):
         if not payload["dry_run"] and payload.get("authorized") is not True:
             raise ValueError("Explicit owner authorization is required.")
+        if payload["mode"] == "autonomous" and not payload["dry_run"]:
+            require_autonomous_isolation()
         with self.lock:
             if self.active():
                 raise BusyError("An AgentBridge run is already active.")
@@ -154,8 +162,7 @@ class ExecutionManager:
             return state | {"status": "cancelling"}
 
     def resume(self, run_id):
-        if not has_autonomous_isolation():
-            raise ProjectError("isolation_unavailable", ISOLATION_MESSAGE)
+        require_autonomous_isolation()
         with self.lock:
             if self.active() or self.engine_busy():
                 raise BusyError("An AgentBridge run is already active.")

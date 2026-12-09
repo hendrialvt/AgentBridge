@@ -18,12 +18,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from agentbridge import History, REVIEW_PROFILES, ROOT, resolve_config
-from bridge_autonomous import ISOLATION_MESSAGE
-from bridge_isolation import has_autonomous_isolation
+from bridge_isolation import isolation_readiness
 from bridge_lock import Lease
 from bridge_models import discover_models
 from bridge_projects import ProjectError, safe_path
-from control_center.execution import ACTIVE, BusyError, ExecutionManager
+from control_center.execution import ACTIVE, BusyError, ExecutionManager, require_autonomous_isolation
 from control_center.storage import Projects, RunHistory, read_json, write_json
 
 
@@ -232,8 +231,7 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
 
     @app.get("/api/autonomous")
     def autonomy_status():
-        available = has_autonomous_isolation()
-        return {"available": available, "message": None if available else ISOLATION_MESSAGE}
+        return isolation_readiness()
 
     @app.get("/api/profiles")
     def profiles():
@@ -248,8 +246,8 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
             raise HTTPException(400, "A diff base is only available in AUDIT.")
         if not body.dry_run and not body.authorized:
             raise HTTPException(403, "Explicit owner authorization is required.")
-        if body.mode == "autonomous" and not body.dry_run and not has_autonomous_isolation():
-            raise ProjectError("isolation_unavailable", ISOLATION_MESSAGE)
+        if body.mode == "autonomous" and not body.dry_run:
+            require_autonomous_isolation()
         return manager.start(projects.prepare(data))
 
     @app.get("/api/runs")

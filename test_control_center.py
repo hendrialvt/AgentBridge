@@ -265,9 +265,14 @@ class ControlCenterTests(unittest.TestCase):
         self.assertEqual(self.client.put("/api/projects/fixture", json=data, headers=MUTATION).status_code, 200)
         options = {"mode": "autonomous", "project": "fixture", "criteria": ["Keep the queue API."],
                    "policy": {"checkpoints": True, "disposable_confirmed": True}}
-        with patch("control_center.server.has_autonomous_isolation", return_value=False):
-            self.assertFalse(self.client.get("/api/autonomous").json()["available"])
-            self.assertEqual(self.submit(**options, dry_run=False, authorized=True).status_code, 400)
+        desktop = {"appcontainer": False, "capabilities": []}
+        with patch("bridge_isolation.current_token", return_value=desktop):
+            readiness = self.client.get("/api/autonomous").json()
+            self.assertFalse(readiness["available"])
+            self.assertEqual(readiness["code"], "isolated_worker_unavailable")
+            rejected = self.submit(**options, dry_run=False, authorized=True)
+            self.assertEqual(rejected.status_code, 400)
+            self.assertIn(readiness["message"], rejected.text)
             self.launch.assert_not_called()
         job = self.submit(**options)
         self.assertEqual(job.status_code, 202)
@@ -281,7 +286,9 @@ class ControlCenterTests(unittest.TestCase):
         self.codex.assert_not_called()
 
     def test_abandoned_autonomous_invocation_is_recorded_as_uncertain(self):
-        job = self.manager.start({"mode": "autonomous", "dry_run": False, "authorized": True})
+        appcontainer = {"appcontainer": True, "capabilities": ["S-1-15-3-1"]}
+        with patch("bridge_isolation.current_token", return_value=appcontainer):
+            job = self.manager.start({"mode": "autonomous", "dry_run": False, "authorized": True})
         history = History(self.root / "runs", job["id"])
         history.write("session.json", {"calls": [{"status": "started", "task": "persist"}],
                                        "tasks": {"persist": {"status": "running"}}, "current_task": "persist"})
