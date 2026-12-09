@@ -36,7 +36,7 @@ Conversation is the default run view. The Plan tab shows Manager recommendations
 
 ### Isolation and recovery
 
-Start the dashboard normally with `.\start-web.ps1`. In **Workspace**, select **AUTONOMOUS** and check isolation readiness under **Execution**. The desktop dashboard can preview autonomous sessions. Live execution and resume require an eligible Windows AppContainer token. The disposable probe verifies the Windows boundary, while Git worktree access and isolated sign-in still block a production worker. See the [Windows isolation feasibility report](ISOLATION.md).
+Start the dashboard normally with `.\start-web.ps1`. In **Workspace**, select **AUTONOMOUS** and check isolation readiness under **Execution**. The desktop dashboard can preview autonomous sessions. The disposable probe verified the Windows boundary and a host-managed Git snapshot. Live execution and resume require a production worker with an eligible Windows AppContainer token and verified isolated provider sign-in. See the [Windows isolation feasibility report](ISOLATION.md).
 
 Run the offline boundary probe from the checkout using the Python installed by setup. It creates a temporary per-user AppContainer and disposable fixtures, runs local tests, and prints the effective worker and child tokens. Keep test repositories under `disposable-projects\` or at `demo-project\` and use fixtures without sensitive data.
 

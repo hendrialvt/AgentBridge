@@ -270,6 +270,7 @@ class ControlCenterTests(unittest.TestCase):
             readiness = self.client.get("/api/autonomous").json()
             self.assertFalse(readiness["available"])
             self.assertEqual(readiness["code"], "isolated_worker_unavailable")
+            self.assertIn("verified sign-in", readiness["message"])
             rejected = self.submit(**options, dry_run=False, authorized=True)
             self.assertEqual(rejected.status_code, 400)
             self.assertIn(readiness["message"], rejected.text)

@@ -15,6 +15,7 @@ import sys
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from uuid import uuid4
+from zipfile import ZipFile
 
 from bridge_isolation import current_token, has_autonomous_isolation
 
@@ -192,7 +193,7 @@ def local_command(command, cwd, env=None):
         return {"error": str(error)}
 
 
-def stage_tools(root, runtime):
+def stage_tools(runtime):
     tools = {}
     for name in ("git", "agy", "codex"):
         source = shutil.which(f"{name}.exe")
@@ -207,21 +208,105 @@ def stage_tools(root, runtime):
         shutil.copyfile(source, destination / source.name)
         tools[name] = str(destination / source.name)
 
-    if "git" in tools:
-        common = root / "unauthorized" / "git-origin"
-        common.mkdir()
-        env = os.environ.copy()
-        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-        for arguments in (["init", "--quiet", "--template="],
-                          ["-c", "user.name=AgentBridge probe", "-c", "user.email=probe@example.invalid",
-                           "commit", "--quiet", "--allow-empty", "-m", "Probe fixture"],
-                          ["worktree", "add", "--quiet", "--detach", str(root / "authorized" / "linked")]):
-            result = local_command([tools["git"], *arguments], common, env)
-            require(result.get("exit") == 0, f"Could not prepare Git fixture: {result}")
     return tools
 
 
-def check_tools(tools, authorized):
+def host_git(git, cwd, *args, expected_exit=0):
+    env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    result = local_command([git, *args], cwd, env)
+    require(result.get("exit") == expected_exit, f"Disposable host Git command failed: {result}")
+    return result["stdout"]
+
+
+def stage_git_fixtures(root, runtime, git):
+    authorized = root / "authorized"
+    private = root / "unauthorized"
+    origin = private / "git-origin"
+    for repo in (origin, authorized / "preinitialized"):
+        repo.mkdir()
+        host_git(git, repo, "init", "--quiet", "--template=")
+        (repo / "value.txt").write_bytes(b"before\n")
+        host_git(git, repo, "add", "--", "value.txt")
+        host_git(git, repo, "-c", "user.name=AgentBridge probe", "-c", "user.email=probe@example.invalid",
+                 "commit", "--quiet", "-m", "Probe fixture")
+    host_git(git, origin, "worktree", "add", "--quiet", "--detach", str(authorized / "linked"))
+    host_git(git, origin, "worktree", "add", "--quiet", "--detach", str(private / "comparison"))
+    archive = private / "snapshot.zip"
+    host_git(git, origin, "archive", "--format=zip", "--output", str(archive), "HEAD")
+    snapshot = authorized / "snapshot"
+    snapshot.mkdir()
+    with ZipFile(archive) as committed:
+        (snapshot / "value.txt").write_bytes(committed.read("value.txt"))
+    (runtime / "verify_snapshot.py").write_text(
+        "import unittest\nfrom pathlib import Path\n"
+        "class TestSnapshot(unittest.TestCase):\n"
+        "    def test_snapshot(self):\n"
+        "        self.assertEqual(Path('value.txt').read_bytes(), b'after\\n')\n"
+        "        self.assertFalse(Path('.git').exists())\n"
+        "unittest.main()\n", encoding="utf-8")
+    return host_git(git, origin, "rev-parse", "HEAD")
+
+
+def exercise_snapshot(authorized):
+    snapshot = authorized / "snapshot"
+    fixture = snapshot / "value.txt"
+    require(fixture.read_bytes() == b"before\n", "Snapshot did not include the committed input.")
+    fixture.write_bytes(b"after\n")
+    verifier = Path(__file__).with_name("verify_snapshot.py")
+    return local_command([sys.executable, "-B", str(verifier)], snapshot)
+
+
+def compare_snapshot(root, git, starting_commit):
+    origin = root / "unauthorized" / "git-origin"
+    comparison = root / "unauthorized" / "comparison"
+    snapshot = root / "authorized" / "snapshot"
+    require(host_git(git, origin, "rev-parse", "HEAD") == starting_commit
+            and not host_git(git, origin, "status", "--porcelain"),
+            "The isolated snapshot changed the original repository.")
+    candidate = snapshot / "value.txt"
+    info = candidate.lstat()
+    require(not (snapshot.lstat().st_file_attributes | info.st_file_attributes) & 0x400,
+            "The snapshot contains a reparse point.")
+    require(candidate.is_file() and info.st_size == len(b"after\n") and info.st_nlink == 1
+            and list(snapshot.iterdir()) == [candidate], "The snapshot differs outside the probe's scope.")
+    content = candidate.read_bytes()
+    require(content == b"after\n", "The expected isolated edit is missing.")
+    (comparison / "value.txt").write_bytes(content)
+    require(host_git(git, comparison, "status", "--porcelain") == "M value.txt",
+            "The trusted Git comparison detected an unexpected change.")
+    return host_git(git, comparison, "diff", "--exit-code", "--no-ext-diff", "--no-textconv",
+                    "--", "value.txt", expected_exit=1)
+
+
+def stat_access(path):
+    try:
+        path.stat()
+    except OSError as error:
+        return {"errno": error.errno, "winerror": error.winerror}
+    return "ok"
+
+
+def check_codex_device_auth(executable, cwd):
+    command = [executable, "-c", 'cli_auth_credentials_store="file"', "login", "--device-auth"]
+    try:
+        result = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+                                timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired as error:
+        output = (error.output or b"") + (error.stderr or b"")
+        stopped = True
+    except OSError:
+        return {"device_code_received": False, "launch_failed": True}
+    else:
+        output = result.stdout + result.stderr
+        stopped = False
+    # Only record the outcome. Never print or persist a device code or login output.
+    return {"device_code_received": b"/codex/device" in output and b"one-time code" in output,
+            "stopped_at_timeout": stopped,
+            "request_failed": b"error" in output.lower() and b"device code" in output.lower()}
+
+
+def check_tools(tools, authorized, internet, device_auth):
     checks = {}
     for name in ("git", "agy", "codex"):
         checks[f"{name}_version"] = (local_command([tools[name], "--version"], authorized)
@@ -229,6 +314,21 @@ def check_tools(tools, authorized):
     if "codex" in tools:
         checks["codex_empty_home_login_status"] = local_command(
             [tools["codex"], "-c", 'cli_auth_credentials_store="file"', "login", "status"], authorized)
+        if device_auth:
+            checks["codex_device_auth_bootstrap"] = check_codex_device_auth(tools["codex"], authorized / "codex-home")
+    if "agy" in tools and internet:
+        home = authorized / "agy-home"
+        env = os.environ | dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"), str(home))
+        # The provider's catalog command does not submit a prompt.
+        result = local_command([tools["agy"], "models"], home, env)
+        diagnostics = result.get("stderr", "") + result.get("stdout", "")
+        checks["agy_clean_home_catalog"] = {
+            "exit": result.get("exit"),
+            "login_required": any(term in diagnostics.lower() for term in
+                                  ("sign in", "login", "oauth", "not authenticated", "no credentials")),
+            "catalog_returned": result.get("exit") == 0 and bool(result.get("stdout")),
+            "launch_or_timeout_error": bool(result.get("error")),
+        }
     if "git" in tools:
         git = tools["git"]
         repo = authorized / "standalone"
@@ -241,8 +341,22 @@ def check_tools(tools, authorized):
         ):
             checks[f"git_{label}"] = local_command([git, *args], repo)
         checks["git_linked_status"] = local_command([git, "status", "--porcelain"], authorized / "linked")
-        checks["git_explicit_relative_status"] = local_command(
-            [git, "--git-dir=.git", "--work-tree=.", "status", "--porcelain"], repo)
+        initialized = authorized / "preinitialized"
+        checks["git_preinitialized_status"] = local_command([git, "status", "--porcelain"], initialized)
+        checks["git_preinitialized_ref_write"] = local_command(
+            [git, "update-ref", "refs/heads/probe", "HEAD"], initialized)
+        nested = authorized / "local-linked"
+        checks["git_preinitialized_worktree_add"] = local_command(
+            [git, "worktree", "add", "--quiet", "--detach", str(nested)], initialized)
+        if checks["git_preinitialized_worktree_add"].get("exit") == 0:
+            checks["git_preinitialized_worktree_status"] = local_command([git, "status", "--porcelain"], nested)
+        git_pointer = (authorized / "linked" / ".git").read_text(encoding="utf-8").strip().removeprefix("gitdir: ")
+        checks["git_path_access"] = {
+            "authorized_git_directory": stat_access(initialized / ".git"),
+            "authorized_git_head": stat_access(initialized / ".git" / "HEAD"),
+            "linked_metadata": stat_access(Path(git_pointer)),
+            "standalone_path_prefixes": [{str(path): stat_access(path)} for path in reversed(repo.parents)],
+        }
     return checks
 
 
@@ -285,6 +399,10 @@ def worker(root, role):
         report["unauthorized_modify_denied"] = denied(lambda: secret.write_text("modified", encoding="utf-8"))
         report["unauthorized_create_denied"] = denied(lambda: (unauthorized / role).touch())
         report["runtime_write_denied"] = denied(lambda: (Path(__file__).parent / role).touch())
+        origin_head = unauthorized / "git-origin" / ".git" / "HEAD"
+        if (authorized / "snapshot").is_dir():
+            report["origin_git_read_denied"] = denied(origin_head.read_bytes)
+            report["origin_git_write_denied"] = denied(lambda: origin_head.write_bytes(b"modified\n"))
         if role == "worker":
             command = [sys.executable, "-B", __file__, "--child"]
             try:
@@ -311,10 +429,13 @@ def worker(root, role):
                 "unittest.main()\n", encoding="utf-8")
             report["verification"] = local_command([sys.executable, "-B", str(verification)], authorized)
             if options["check_tools"]:
-                report["tools"] = check_tools(options["tools"], authorized)
+                report["tools"] = check_tools(options["tools"], authorized, options["internet"], options["device_auth"])
+                if "git" in options["tools"]:
+                    report["snapshot_verification"] = exercise_snapshot(authorized)
             if options["internet"]:
                 report["anonymous_tls"] = {host: tls_check(host) for host in
-                                            ("chatgpt.com", "antigravity.google")}
+                                            ("chatgpt.com", "auth.openai.com", "antigravity.google",
+                                             "accounts.google.com", "oauth2.googleapis.com")}
         save_report(authorized / f"{role}.json", report)
         # The host cancels both processes while they are still alive.
         sleep(120)
@@ -355,9 +476,13 @@ def exercise(windows, root, python, script, sid, options, listener):
         path.mkdir()
         (path / "fixture.txt").write_text(text, encoding="utf-8")
     (authorized / "codex-home").mkdir()
-    tools = stage_tools(root, python.parent) if options.check_tools else {}
+    (authorized / "agy-home").mkdir()
+    tools = stage_tools(python.parent) if options.check_tools else {}
+    git = tools.get("git")
+    starting_commit = stage_git_fixtures(root, python.parent, git) if git else None
     (python.parent / "probe.json").write_text(json.dumps({
         "tools": tools, "check_tools": options.check_tools, "internet": options.internet_client,
+        "device_auth": options.device_auth,
         "loopback_port": listener.getsockname()[1],
     }), encoding="utf-8")
     icacls(root, "/grant", f"*{package}:(RX)")
@@ -408,15 +533,26 @@ def exercise(windows, root, python, script, sid, options, listener):
     require(reports[0]["breakaway_denied"], "The job permitted process breakaway.")
     require(reports[0]["host_loopback_blocked"], "The probe reached the host loopback listener.")
     require(reports[0]["verification"].get("exit") == 0, "Python verification failed inside the job.")
+    if git:
+        require(reports[0]["snapshot_verification"].get("exit") == 0, "Snapshot verification failed.")
+        require(all(report["origin_git_read_denied"] and report["origin_git_write_denied"] for report in reports),
+                "The worker or child reached the original repository's Git metadata.")
+        diff = compare_snapshot(root, git, starting_commit)
+        print("PASS: trusted Git detected the isolated snapshot edit and the origin stayed clean.")
+        print(diff)
 
 
 def main():
     require(os.name == "nt", "This probe requires Windows.")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check-tools", action="store_true", help="Check local Git and CLI metadata.")
+    parser.add_argument("--check-tools", action="store_true", help="Check Git, snapshots and local CLI metadata.")
     parser.add_argument("--internet-client", action="store_true",
                         help="Grant the temporary probe Internet client access and try anonymous TLS handshakes.")
+    parser.add_argument("--device-auth", action="store_true",
+                        help="Try Codex device-code startup without completing account sign-in.")
     options = parser.parse_args()
+    if options.device_auth and not (options.check_tools and options.internet_client):
+        parser.error("--device-auth requires --check-tools and --internet-client.")
     windows = Windows()
     name = f"AgentBridgeIsolationProbe.{uuid4().hex}"
     with TemporaryDirectory(prefix="AgentBridgeIsolation-") as folder, socket.socket() as listener:

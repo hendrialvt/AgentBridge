@@ -26,9 +26,10 @@ def isolation_readiness():
                 "message": "Live AUTONOMOUS requires Windows AppContainer. You can still run a dry run."}
     if not token["appcontainer"]:
         return {"available": False, "code": "isolated_worker_unavailable",
-                "message": "This dashboard runs on the desktop and has no isolated worker. "
-                           "Live AUTONOMOUS needs an AppContainer with verified Git worktree access and "
-                           "isolated Antigravity and Codex sign-in. You can still run a dry run."}
+                "message": "This desktop dashboard has no isolated worker. The disposable probe verified "
+                           "snapshot editing with host-managed Git. Live AUTONOMOUS still requires "
+                           "verified sign-in for both Antigravity and Codex inside the isolated runtime. "
+                           "You can still run a dry run."}
     if not _allows_autonomous(token):
         return {"available": False, "code": "capabilities_rejected",
                 "message": "The AppContainer token has a capability AgentBridge does not allow. "
