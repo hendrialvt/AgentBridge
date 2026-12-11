@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 
 export const agents = { antigravity: 'Antigravity', codex: 'Codex' } as const
 export type Agent = keyof typeof agents
-export type Mode = 'discuss' | 'develop' | 'audit' | 'autonomous'
+export type Mode = 'discuss' | 'develop' | 'audit' | 'autonomous' | 'assisted'
 export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
 export const efforts: Effort[] = ['minimal', 'low', 'medium', 'high', 'xhigh']
 export const models = {
@@ -61,7 +61,7 @@ export type Session = {
   execution?: ExecutionBinding
   objective: string; criteria: Record<string, string>; policy: Policy; checkpoint: string | null
   plan: { summary: string; disposition: string; tasks: {
-    id: string; title: string; description: string; dependencies: string[]; criteria: string[]
+    id: string; title: string; description: string; dependencies: string[]; criteria: string[]; paths: string[]
     model: string; effort: Effort; profile: string; effective_profile: string
   }[] } | null
   tasks: Record<string, { status: string; baseline?: string; checkpoint?: string; reason?: string }>
@@ -97,7 +97,8 @@ export const isActive = (job?: Job | null) => Boolean(job && ['queued', 'running
 
 export function outcomeLabel(mode: Mode, outcome?: string) {
   if (outcome === 'approved') return { discuss: 'Proposal approved', develop: 'Implementation approved',
-    audit: 'Audit passed', autonomous: 'Implementation approved' }[mode]
+    audit: 'Audit passed', autonomous: 'Implementation approved', assisted: 'Implementation approved' }[mode]
+  if (outcome === 'awaiting_task') return 'Awaiting task authorization'
   if (outcome === 'objective_completed') return 'Objective completed'
   if (outcome === 'invocation_limit') return 'Invocation limit reached'
   return outcome || 'unfinished'

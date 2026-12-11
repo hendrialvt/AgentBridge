@@ -50,7 +50,7 @@ class Policy:
     disposable_confirmed: bool = False
 
     @classmethod
-    def load(cls, raw):
+    def load(cls, raw, *, require_disposable=True):
         require(isinstance(raw, dict) and raw.keys() <= cls.__dataclass_fields__.keys(),
                 "invalid_policy", "The autonomous policy contains unknown fields.")
         policy = cls(**raw)
@@ -65,8 +65,9 @@ class Policy:
         require(isinstance(policy.manager_model, str) and MODEL_ID.fullmatch(policy.manager_model)
                 and policy.manager_effort in EFFORTS and policy.minimum_profile in PROFILES,
                 "invalid_policy", "The manager model, effort, or minimum review profile is invalid.")
-        require(policy.checkpoints is True and policy.disposable_confirmed is True, "invalid_policy",
-                "Authorize local checkpoints and confirm the target is disposable.")
+        require(policy.checkpoints is True, "invalid_policy", "Authorize local checkpoints.")
+        require(not require_disposable or policy.disposable_confirmed is True, "invalid_policy",
+                "Confirm the target is disposable.")
         return replace(policy, implementation_models=tuple(policy.implementation_models),
                        reviewer_efforts=tuple(policy.reviewer_efforts))
 
@@ -78,12 +79,17 @@ class Policy:
                 "An authorized model or effort is unavailable in the installed CLI catalogs.")
 
 
-def prepare_autonomous(root, project, objective, criteria, raw_policy):
+def prepare_manager_policy(project, objective, criteria, raw_policy, *, require_disposable=True):
     require(text(objective, 12000) and isinstance(criteria, list) and 1 <= len(criteria) <= 16
             and distinct(criteria, lambda value: text(value, 1000)), "invalid_objective",
             "Enter an objective and one to sixteen distinct acceptance criteria.")
-    policy = Policy.load(raw_policy)
+    policy = Policy.load(raw_policy, require_disposable=require_disposable)
     validate_verifiers(project.verification)
+    return policy
+
+
+def prepare_autonomous(root, project, objective, criteria, raw_policy):
+    policy = prepare_manager_policy(project, objective, criteria, raw_policy)
     target = project.repository
     disposable = root / "disposable-projects"
     require(target == root / "demo-project" or (target != disposable and target.is_relative_to(disposable)),
@@ -105,6 +111,11 @@ def structured(response, fields, kind, message):
 def next_task(tasks, status):
     return next((task for task in tasks if status[task["id"]] == "pending"
                  and all(status[dependency] == "completed" for dependency in task["dependencies"])), None)
+
+
+def eligible_task(state):
+    statuses = {key: task["status"] for key, task in state["tasks"].items()}
+    return next_task((state["plan"] or {}).get("tasks", []), statuses)
 
 
 def validate_plan(plan, policy, project, criteria, objective):
@@ -197,23 +208,20 @@ class ProjectMemory:
         self.write("owner.json", data)
 
 
-class AutonomousSession:
-    def __init__(self, root, engineering, config, objective, criteria, policy, *,
-                 runtime: ExecutionBackend | None = None):
+class ManagerSession:
+    mode = "autonomous"
+    def __init__(self, root, engineering, config, objective, criteria, policy):
         self.root = root
         self.engineering = engineering
         self.config = config
         self.objective = objective
         self.criteria = {f"A{i}": item for i, item in enumerate(criteria, 1)}
         self.policy = policy
-        self.backend = default_backend() if runtime is None else runtime
-        self.execution = execution_binding(self.backend.name)
-        self.engineering.verification_runner = self.backend.verify
         self.history = engineering.history
         self.memory = ProjectMemory(root, engineering.project)
         self.state = {
             "objective": objective, "criteria": self.criteria, "policy": asdict(policy),
-            "execution": self.execution, "plan": None,
+            "plan": None,
             "tasks": {}, "calls": [], "checkpoints": [], "checkpoint": None, "starting_commit": None, "assessment": None,
             "outcome": None, "current_task": None,
         }
@@ -241,7 +249,7 @@ class AutonomousSession:
         self.history.event("agent_started", **fields, remaining_invocations=self.remaining)
         self.history.show(f"[{role}] {provider} · {self.active_task or purpose} · {self.remaining} calls remain")
         try:
-            response = self.backend.call(provider, adapter, prompt, self.engineering)
+            response = self.invoke_provider(provider, adapter, prompt)
         except ProjectError as error:
             call.update(status="uncertain", error=error.details)
             self.persist()
@@ -315,7 +323,7 @@ class AutonomousSession:
             "manager_recommendations": assessment.get("recommendations", []), "updated": utc_now(),
         })
 
-    def run_tasks(self):
+    def run_tasks(self, *, single=False):
         engineering = self.engineering
         if not self.state["plan"] or self.state["plan"]["disposition"] != "READY":
             return "blocked"
@@ -324,6 +332,8 @@ class AutonomousSession:
         while task := next_task(tasks, {key: entry["status"] for key, entry in states.items()}):
             identifier = task["id"]
             others = sum(key != identifier and entry["status"] == "pending" for key, entry in states.items())
+            if single and self.remaining < 3 + 2 * others:
+                return "invocation_limit"
             if self.remaining < 3:
                 return "invocation_limit"
             self.active_task = self.state["current_task"] = identifier
@@ -356,16 +366,28 @@ class AutonomousSession:
                 engineering.task_paths = None
                 self.active_task = self.state["current_task"] = None
                 self.persist()
+            if single:
+                break
         if any(item["status"] != "completed" for item in states.values()):
-            return "blocked"
+            return "awaiting_task" if single and eligible_task(self.state) else "blocked"
         engineering.baseline = engineering.head
         snapshot = engineering.capture("objective")
         verification = engineering.verify(0, snapshot, label="objective")
+        reviews = {}
+        if single:
+            for key, row in states.items():
+                path = self.history.path / row["review"]
+                safe_path(path)
+                review = json.loads(path.read_text(encoding="utf-8"))
+                reviews[key] = {"summary": review["summary"][:1000], "findings": [
+                    finding["description"][:400] for finding in review["findings"][:5]]}
         response = self.manager("assessment", (
             "Assess the whole objective against verified checkpoints and consolidated changes. "
             "Only use COMPLETE if every owner criterion is met. Recommendations are advisory.\n"
             + json.dumps(self.history.redact({
                 "objective": self.objective, "criteria": self.criteria, "tasks": states,
+                **({"plan": self.state["plan"], "reviews": reviews, "remaining_invocations": self.remaining}
+                   if single else {}),
                 "git_diff": snapshot[1], "verification": [{**row, "stdout": row["stdout"][-2000:],
                                                           "stderr": row["stderr"][-2000:]} for row in verification],
             }))), "manager-assessment.schema.json")
@@ -378,26 +400,6 @@ class AutonomousSession:
         self.history.event("assessment_validated", verdict=value["verdict"])
         return "objective_completed" if value["verdict"] == "COMPLETE" else "blocked"
 
-    def restore(self):
-        saved = json.loads((self.history.path / "session.json").read_text(encoding="utf-8"))
-        require(saved.get("execution") == self.execution, "resume_policy",
-                "Resuming requires the original execution backend and policy version.")
-        require(saved["objective"] == self.objective and saved["criteria"] == self.criteria
-                and json.dumps(saved["policy"], sort_keys=True) == json.dumps(asdict(self.policy), sort_keys=True),
-                "resume_policy", "Resuming requires the original objective and policy.")
-        require(saved["plan"] and saved["checkpoint"] and not any(call["purpose"] == "assessment" for call in saved["calls"])
-                and not saved["assessment"], "resume_unavailable",
-                "The session has no resumable checkpoint or an assessment was already attempted.")
-        for call in saved["calls"]:
-            if call["status"] == "started":
-                call["status"] = "uncertain"
-        for identifier, task in saved["tasks"].items():
-            if task["status"] == "running":
-                task["status"] = "uncertain" if any(call["task"] == identifier for call in saved["calls"]) else "pending"
-        self.state = {"checkpoints": []} | saved | {"current_task": None, "outcome": None}
-        self.persist()
-        self.history.event("session_resumed", remaining_invocations=self.remaining)
-
     def finish(self, outcome, error=None, *, remember=True):
         self.state.update(outcome=outcome, error=error, current_task=None)
         self.persist()
@@ -407,8 +409,8 @@ class AutonomousSession:
                     if items and all(call["usage"].get(field) is not None for call in items) else None
                     for field in TOKEN_FIELDS}
         result = {
-            "mode": "autonomous", "outcome": outcome, "project": self.engineering.project.name,
-            "execution": self.execution,
+            "mode": self.mode, "outcome": outcome, "project": self.engineering.project.name,
+            **({"execution": self.state["execution"]} if "execution" in self.state else {}),
             "invocations": len(calls), "remaining_invocations": self.remaining, "error": error,
             "final_verdict": (self.state["assessment"] or {}).get("verdict"),
             "usage": {agent: total_calls([call for call in calls if call["provider"] == agent]) for agent in AGENTS},
@@ -440,6 +442,38 @@ class AutonomousSession:
         if remember:
             self.remember()
         return result
+
+class AutonomousSession(ManagerSession):
+    def __init__(self, root, engineering, config, objective, criteria, policy, *,
+                 runtime: ExecutionBackend | None = None):
+        super().__init__(root, engineering, config, objective, criteria, policy)
+        self.backend = default_backend() if runtime is None else runtime
+        self.execution = execution_binding(self.backend.name)
+        self.state["execution"] = self.execution
+        self.engineering.verification_runner = self.backend.verify
+
+    def invoke_provider(self, provider, adapter, prompt):
+        return self.backend.call(provider, adapter, prompt, self.engineering)
+
+    def restore(self):
+        saved = json.loads((self.history.path / "session.json").read_text(encoding="utf-8"))
+        require(saved.get("execution") == self.execution, "resume_policy",
+                "Resuming requires the original execution backend and policy version.")
+        require(saved["objective"] == self.objective and saved["criteria"] == self.criteria
+                and json.dumps(saved["policy"], sort_keys=True) == json.dumps(asdict(self.policy), sort_keys=True),
+                "resume_policy", "Resuming requires the original objective and policy.")
+        require(saved["plan"] and saved["checkpoint"] and not any(call["purpose"] == "assessment" for call in saved["calls"])
+                and not saved["assessment"], "resume_unavailable",
+                "The session has no resumable checkpoint or an assessment was already attempted.")
+        for call in saved["calls"]:
+            if call["status"] == "started":
+                call["status"] = "uncertain"
+        for identifier, task in saved["tasks"].items():
+            if task["status"] == "running":
+                task["status"] = "uncertain" if any(call["task"] == identifier for call in saved["calls"]) else "pending"
+        self.state = {"checkpoints": []} | saved | {"current_task": None, "outcome": None}
+        self.persist()
+        self.history.event("session_resumed", remaining_invocations=self.remaining)
 
     def run(self, *, dry_run=False, resume=False):
         self.config.validate()

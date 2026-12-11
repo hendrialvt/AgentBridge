@@ -1,4 +1,4 @@
-# AgentBridge v0.4.2
+# AgentBridge v0.5
 
 AgentBridge connects Antigravity and Codex on Windows using Python 3.12 and the standard library. It reads structured Codex verdicts, tracks each provider’s usage, and keeps private run history locally. The original proof of concept remains in `bridge.ps1`.
 
@@ -7,7 +7,6 @@ AgentBridge connects Antigravity and Codex on Windows using Python 3.12 and the 
 Install Python 3.12 and Node.js 22.12 or later with npm. The dashboard uses FastAPI 0.135.1, Uvicorn 0.41.0, React 19.2.4, TypeScript 5.9.3, Vite 7.3.1, and Tailwind CSS 4.2.1. Python dependency pins are in `requirements-web.txt` and frontend dependency pins are in `web/package-lock.json`.
 
 ```powershell
-Set-Location -LiteralPath 'C:\Users\Dinovaa\Desktop\AgentBridge'
 .\setup-web.ps1
 .\start-web.ps1
 ```
@@ -25,6 +24,24 @@ Register a repository on **Projects**, then choose a mode and enter an assignmen
 The dashboard stores projects in the same ignored `projects.local.json` used by the CLI. Dashboard defaults and job state are under `.agentbridge-web\`. The storage settings accept optional subfolder names inside the ignored `runs\` and `worktrees\` directories. Verification commands must be explicitly configured with native executables and argument arrays. The web API rejects shell executables, direct Git commands, and inline interpreter evaluation. For Python, use a verifier such as `python.exe -B -m unittest` with an absolute executable path instead of the CLI demo’s inline Python command.
 
 The dashboard permits one active run and shares the live-execution lock with the CLI. It streams controller events and labels agent responses separately. A surviving worker continues across a browser or backend restart. A worker that stopped without a result is marked interrupted, and AgentBridge does not replay model calls. Cancellation uses the engine’s Windows process-tree termination. Programs that detach from that tree may survive forced termination.
+
+## Manager-assisted engineering
+
+Select **ASSISTED** in Workspace and choose a registered project. Put project-specific guidance in **Project instructions** and approved decisions or conventions in **Project memory**. Enter the objective and acceptance criteria, choose models, set a session invocation allowance, and allow local checkpoints. **Generate Manager plan** authorizes one Codex call. The controller validates task dependencies, allowed paths, criteria, verification references, models and the remaining invocation budget.
+
+The **Plan** tab shows the validated queue and the next eligible task. **Authorize this task** starts one bounded DEVELOP step with Antigravity implementation, configured verification, independent Codex review, and remediation when the remaining budget and review-cycle limit permit it. The last task authorization also covers final verification and one Codex assessment. The Run view shows conversations, provider usage, verification, review findings and local checkpoints. The **Acceptance** tab shows manual acceptance commands.
+
+ASSISTED uses the desktop-account provider CLIs with the same native sandbox options as bounded DEVELOP. The worktree and Git checks control what AgentBridge accepts as project changes. Files outside the worktree and provider credentials remain at risk, tools may reach the network, and detached processes can survive cancellation. Verification runs with the local account’s permissions. Both AUTONOMOUS backends retain their own readiness gates.
+
+If an authorization is interrupted before its task starts, authorize the eligible task again. A started or uncertain invocation still consumes its reservation and is never replayed. The original repository must still match its pinned commit and the preserved worktree must be clean at its last checkpoint. Tasks depending on uncertain work stay blocked. A failed configured verification stops the task before review. The Manager does not replan automatically, and a failed or interrupted assessment requires manual inspection of the checkpoints.
+
+### First supervised disposable-project demonstration
+
+1. Run `.\setup-web.ps1` when dependencies or the frontend build need setup, then run `.\start-web.ps1` from the checkout. Sign in at `http://127.0.0.1:8765`.
+2. Create the clean, committed queue fixture from [the disposable repository example](#preview-against-a-disposable-repository). Register it in **Projects** with `.` as its working directory and only `queue_demo.py` as an allowed edit. Configure the full Python executable path followed by `-B`, `-m`, `unittest` on separate argument lines.
+3. In **Workspace → ASSISTED**, enter the objective “Implement queue normalization” and criterion “`normalize` trims whitespace and lowercases input.” Allow one task, one review cycle, four total calls and local checkpoints. Choose the installed models and run **Dry run** first.
+4. Open the assignment again, acknowledge the desktop-account limits, and select **Generate Manager plan**. Inspect the plan’s dependencies, file scope and criterion. Select **Authorize this task** when satisfied.
+5. Inspect the implementation conversation, verification, independent review and final assessment. Review the local checkpoint and accept it manually if appropriate. The four-call allowance covers planning, implementation, review and assessment.
 
 ## Autonomous sessions
 

@@ -218,7 +218,7 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
         antigravity_model: agy || null, codex_model: codex || null, codex_reasoning_effort: effort || null,
         max_review_cycles: cycles ? Number(cycles) : null, review_profile: profile,
         base_ref: mode === 'audit' ? base || null : null, dry_run: preview, authorized: preview ? false : authorized,
-        criteria: mode === 'autonomous' ? lines(criteria) : null, policy: mode === 'autonomous' ? policy : null,
+        criteria: planned ? lines(criteria) : null, policy: planned ? policy : null,
         execution_backend: mode === 'autonomous' ? backend : null,
       })
       open(job.id)
@@ -227,11 +227,13 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   }
   const current = mode === 'discuss' ? undefined : projects.data?.[project]
   const autonomous = mode === 'autonomous'
+  const assisted = mode === 'assisted'
+  const planned = autonomous || assisted
   const readiness = [checkedIsolation, isolation.data].find(status => status?.execution.backend === backend)
   const available = catalog || discovered.data
-  const limits = autonomous ? policy.max_invocations : mode === 'audit' ? 1 : Number(cycles || settings.data?.engine.max_review_cycles || 1) * 2
+  const limits = planned ? policy.max_invocations : mode === 'audit' ? 1 : Number(cycles || settings.data?.engine.max_review_cycles || 1) * 2
   const ready = Boolean(assignment.trim() && (mode === 'discuss' || project) &&
-    (!autonomous || (lines(criteria).length && policy.checkpoints && policy.disposable_confirmed)))
+    (!planned || (lines(criteria).length && policy.checkpoints && (!autonomous || policy.disposable_confirmed))))
   return <>
     <PageTop title="Workspace" text="Prepare an assignment and choose how the agents should collaborate." />
     <ErrorText>{error || projects.error || profiles.error || settings.error}</ErrorText>
@@ -242,7 +244,8 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
             <div className="form-grid">
               <Field label="Operating mode"><select value={mode} onChange={e => change(setMode, e.target.value as Mode)}>
                 <option value="discuss">DISCUSS · Advisory proposal</option><option value="develop">DEVELOP · Isolated implementation</option>
-                <option value="audit">AUDIT · Independent review</option><option value="autonomous">AUTONOMOUS · Objective and tasks</option>
+                <option value="audit">AUDIT · Independent review</option><option value="assisted">ASSISTED · Manager plan and owner-authorized tasks</option>
+                <option value="autonomous">AUTONOMOUS · Objective and tasks</option>
               </select></Field>
               <Field label="Project"><select value={mode === 'discuss' ? '' : project} disabled={mode === 'discuss'}
                 onChange={e => change(setProject, e.target.value)}>
@@ -252,10 +255,10 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
             </div>
             {mode === 'audit' && <Field label="Diff base" hint="Optional commit or Git ref. Defaults to HEAD.">
               <input className="mono" value={base} onChange={e => change(setBase, e.target.value)} /></Field>}
-            <Field label={autonomous ? 'Engineering objective' : 'Owner assignment'}><textarea className="assignment-input" rows={9} value={assignment} maxLength={12000}
+            <Field label={planned ? 'Engineering objective' : 'Owner assignment'}><textarea className="assignment-input" rows={9} value={assignment} maxLength={12000}
               placeholder="Describe the task, desired behavior, and acceptance criteria."
               onChange={e => change(setAssignment, e.target.value)} /></Field>
-            {autonomous && <Field label="Acceptance criteria" hint="One criterion per line.">
+            {planned && <Field label="Acceptance criteria" hint="One criterion per line. The Manager also uses the registered project instructions and project memory.">
               <textarea rows={4} value={criteria} onChange={e => change(setCriteria, e.target.value)} />
             </Field>}
           </div>
@@ -263,20 +266,20 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
         <Panel title="Models and review" action={<Button disabled={refreshing} onClick={() => void refresh()}>
           <RefreshCw size={14} /> {refreshing ? 'Refreshing…' : 'Refresh model lists'}</Button>}>
           <div className="panel-body form-grid">
-            {mode !== 'audit' && !autonomous && <Field label="Antigravity model"><ModelInput agent="antigravity" catalog={available} value={agy} change={value => change(setAgy, value)}
+            {mode !== 'audit' && !planned && <Field label="Antigravity model"><ModelInput agent="antigravity" catalog={available} value={agy} change={value => change(setAgy, value)}
               placeholder={current?.antigravity_model || settings.data?.engine.antigravity_model} /></Field>}
             <Field label="Codex reviewer model"><ModelInput agent="codex" catalog={available} value={codex} change={value => change(setCodex, value)}
               placeholder={current?.codex_model || settings.data?.engine.codex_model} /></Field>
-            {!autonomous && <Field label="Reviewer reasoning"><EffortSelect inherit value={effort} change={value => change(setEffort, value)} /></Field>}
-            {!autonomous && <Field label="Review profile"><select value={profile} onChange={e => change(setProfile, e.target.value)}>
+            {!planned && <Field label="Reviewer reasoning"><EffortSelect inherit value={effort} change={value => change(setEffort, value)} /></Field>}
+            {!planned && <Field label="Review profile"><select value={profile} onChange={e => change(setProfile, e.target.value)}>
               {['PRACTICAL', 'STANDARD', 'STRICT'].map(value => <option key={value}>{value}</option>)}
             </select></Field>}
-            {mode !== 'audit' && !autonomous && <Field label="Maximum review cycles"><select value={cycles} onChange={e => change(setCycles, e.target.value)}>
+            {mode !== 'audit' && !planned && <Field label="Maximum review cycles"><select value={cycles} onChange={e => change(setCycles, e.target.value)}>
               <option value="">Use default</option><option value="1">1 review cycle</option><option value="2">2 review cycles</option>
             </select></Field>}
           </div>
         </Panel>
-        {autonomous && <PolicyEditor policy={policy} edit={setPolicyValue} catalog={available}
+        {planned && <PolicyEditor policy={policy} edit={setPolicyValue} catalog={available} autonomous={autonomous}
           reviewer={codex || current?.codex_model || settings.data?.engine.codex_model || 'gpt-6.2-sol'} />}
       </div>
       <div className="stack">
@@ -299,7 +302,9 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
                 <br />{isolation.error ? 'The dashboard could not check isolation readiness. You can still run a dry run.'
                   : readiness?.message || 'Waiting for the local server to check runtime readiness.'}
               </span></div>
-              : <div className="notice"><ShieldCheck size={17} /><span>{mode === 'develop'
+              : <div className="notice"><ShieldCheck size={17} /><span>{assisted
+                ? 'Uses the desktop-account CLIs. Worktrees and Git checks limit accepted edits. Unrelated files and provider credentials may remain accessible, tools may reach the network, and detached processes may survive cancellation.'
+                : mode === 'develop'
                 ? 'Changes stay in a Git worktree. Antigravity filesystem confinement is not established.'
                 : 'A dry run validates the setup without calling either agent.'}</span></div>}
             {autonomous && readiness && <>
@@ -315,11 +320,11 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
               }}>{checkingIsolation ? 'Checking sign-in…' : 'Check provider sign-in'}</Button>}
             </>}
             <label className="authorize"><input type="checkbox" checked={authorized} onChange={e => setAuthorized(e.target.checked)} />
-              <span>Authorize live agent calls for this assignment.</span></label>
+              <span>{assisted ? 'I accept these limits and authorize one Manager planning call.' : 'Authorize live agent calls for this assignment.'}</span></label>
             <Button disabled={busy || !ready} onClick={() => void submit(true)}><FlaskConical size={16} /> Dry run</Button>
             <Button tone="primary" disabled={busy || !ready || !authorized ||
               (autonomous && (!readiness?.available || Boolean(isolation.error)))} onClick={() => void submit(false)}>
-              {busy ? 'Submitting…' : 'Start execution'} <ArrowRight size={16} /></Button>
+              {busy ? 'Submitting…' : assisted ? 'Generate Manager plan' : 'Start execution'} <ArrowRight size={16} /></Button>
           </div>
         </Panel>
         <div className="notice profile-note"><CircleHelp size={17} /><span>{profiles.data?.[profile] || 'Review guidance is applied by the controller.'}</span></div>
@@ -328,7 +333,7 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   </>
 }
 
-function PolicyEditor({ policy, edit, catalog, reviewer }: { policy: Policy; catalog?: Catalog; reviewer: string;
+function PolicyEditor({ policy, edit, catalog, reviewer, autonomous }: { policy: Policy; catalog?: Catalog; reviewer: string; autonomous: boolean;
   edit: <K extends keyof Policy>(key: K, value: Policy[K]) => void }) {
   const [search, setSearch] = useState('')
   const choices = catalog?.antigravity || models.antigravity.map(model => ({ id: model, name: model }))
@@ -357,8 +362,8 @@ function PolicyEditor({ policy, edit, catalog, reviewer }: { policy: Policy; cat
         onChange={() => edit('reviewer_efforts', toggle(policy.reviewer_efforts, value))} />{value}</label>)}</div></fieldset>
     <label className="authorize full"><input type="checkbox" checked={policy.checkpoints}
       onChange={e => edit('checkpoints', e.target.checked)} />Allow approved local checkpoints on the session branch.</label>
-    <label className="authorize full"><input type="checkbox" checked={policy.disposable_confirmed}
-      onChange={e => edit('disposable_confirmed', e.target.checked)} />Confirm this is a disposable project with no sensitive data.</label>
+    {autonomous && <label className="authorize full"><input type="checkbox" checked={policy.disposable_confirmed}
+      onChange={e => edit('disposable_confirmed', e.target.checked)} />Confirm this is a disposable project with no sensitive data.</label>}
   </div></Panel>
 }
 

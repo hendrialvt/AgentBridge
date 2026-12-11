@@ -16,6 +16,7 @@ from bridge_projects import Git, find_git
 from control_center.execution import ExecutionManager, job_path, run_worker
 from control_center.server import create_app
 from control_center.storage import read_json, write_json
+from test_autonomous import AUTHORITY, item, plan, response
 
 
 URL = "http://127.0.0.1:8765"
@@ -126,6 +127,101 @@ class ControlCenterTests(unittest.TestCase):
         self.assertEqual(self.submit().status_code, 202)
         self.assertEqual(self.submit().status_code, 409)
         self.launch.assert_called_once()
+
+    def test_assisted_plan_task_authorization_and_remediation(self):
+        self.sign_in()
+        target, git, data = self.create_project()
+        head = git.text(target, "rev-parse", "HEAD")
+        self.assertEqual(self.client.put("/api/projects/fixture", headers=MUTATION, json=data).status_code, 200)
+        first = item("first", "queue_demo.py", "A1")
+        second = item("second", "queue_demo.py", "A2", ["first"])
+        revision = {"severity": "HIGH", "blocking": True, "description": "Add a comment.",
+                    "recommended_correction": "Document the value."}
+        approved = response({"verdict": "APPROVE", "summary": "Verified", "findings": []})
+        self.codex.side_effect = [response(plan(second, first)),
+                                  response({"verdict": "REVISION_REQUIRED", "summary": "Revise", "findings": [revision]}),
+                                  approved, approved, response({"verdict": "COMPLETE", "summary": "Complete",
+                                      "criteria_met": ["A1", "A2"], "blockers": [], "recommendations": []})]
+        edits = iter([b"value = 1\n", b"# Queue value\nvalue = 1\n", b"# Queue default\nvalue = 1\n"])
+
+        def implement(adapter, prompt):
+            (adapter.root / "queue_demo.py").write_bytes(next(edits))
+            return Response(exit_code=0, text="Edited fixture.")
+
+        self.agy.side_effect = implement
+        accepted = self.submit(mode="assisted", project="fixture", authorized=True, dry_run=False,
+                               criteria=["Set the default", "Document the default"],
+                               policy={"checkpoints": True, "max_invocations": 8})
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        run_id = accepted.json()["id"]
+        path = "/api/runs/" + run_id
+
+        def authorize(task, allowed=True):
+            return self.client.post(path + "/tasks/authorize", headers=MUTATION,
+                                    json={"task": task, "authorized": allowed})
+
+        run_worker(self.root, run_id)
+        self.agy.assert_not_called()
+        self.assertEqual(self.codex.call_count, 1)
+        self.assertEqual(authorize("first", False).status_code, 403)
+        self.assertEqual(authorize("second").status_code, 400)
+        started = authorize("first")
+        self.assertEqual(started.status_code, 202, started.text)
+        self.assertEqual(authorize("first").status_code, 409)
+        # Simulate a process restart before this queued authorization reaches a provider.
+        self.manager.pending[run_id].poll.return_value = 1
+        self.assertEqual(self.client.get(path).json()["state"]["status"], "interrupted")
+        resumed = authorize("first")
+        self.assertEqual(resumed.status_code, 202, resumed.text)
+        run_worker(self.root, run_id)
+        middle = self.client.get(path).json()
+        self.assertEqual(middle["result"]["outcome"], "awaiting_task", middle["result"])
+        self.assertEqual(middle["session"]["tasks"]["second"]["status"], "pending")
+        self.assertEqual(middle["session"]["remaining_invocations"], 3)
+        self.assertEqual(len(middle["session"]["checkpoints"]), 1)
+        self.assertEqual(self.agy.call_count, 2)
+        self.assertEqual(authorize("first").status_code, 400)
+        self.assertEqual(authorize("second").status_code, 202)
+        run_worker(self.root, run_id)
+        final = self.client.get(path).json()
+        self.assertEqual(final["result"]["outcome"], "objective_completed", final["result"])
+        self.assertEqual(final["result"]["invocations"], 8)
+        self.assertEqual(final["result"]["remaining_invocations"], 0)
+        self.assertEqual(len(final["session"]["checkpoints"]), 2)
+        self.assertIn("verification-first-2.json", final["artifacts"])
+        self.assertEqual(git.text(target, "rev-parse", "HEAD"), head)
+        self.assertTrue(git.clean(target))
+
+    def test_assisted_interrupted_call_is_charged_and_cannot_be_replayed(self):
+        self.sign_in()
+        _, _, data = self.create_project(disposable=True)
+        self.assertEqual(self.client.put("/api/projects/fixture", headers=MUTATION, json=data).status_code, 200)
+        self.codex.return_value = response(plan(item("first", "queue_demo.py", "A1")))
+        accepted = self.submit(mode="assisted", project="fixture", authorized=True, dry_run=False,
+                               criteria=["Set the default"], policy=AUTHORITY | {"max_invocations": 4})
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        run_id = accepted.json()["id"]
+        path = "/api/runs/" + run_id
+        run_worker(self.root, run_id)
+        authorization = {"task": "first", "authorized": True}
+        self.assertEqual(self.client.post(path + "/tasks/authorize", headers=MUTATION, json=authorization).status_code, 202)
+
+        journal_path = self.root / "runs" / run_id / "session.json"
+        journal = read_json(journal_path)
+        journal["tasks"]["first"]["status"] = "running"
+        journal["calls"].append(journal["calls"][0] | {"ordinal": 2, "status": "started", "task": "first",
+                                                     "provider": "antigravity", "purpose": None, "usage": {}})
+        journal.update(current_task="first", remaining_invocations=2)
+        write_json(journal_path, journal)
+        self.manager.pending[run_id].poll.return_value = 1
+        recovered = self.client.get(path).json()
+        self.assertEqual(recovered["state"]["status"], "interrupted")
+        self.assertEqual(recovered["session"]["calls"][1]["status"], "uncertain")
+        self.assertEqual(recovered["session"]["tasks"]["first"]["status"], "uncertain")
+        self.assertEqual(recovered["session"]["remaining_invocations"], 2)
+        self.assertEqual(self.client.post(path + "/tasks/authorize", headers=MUTATION, json=authorization).status_code, 400)
+        self.agy.assert_not_called()
+        self.assertEqual(self.codex.call_count, 1)
 
     def test_cancel_queued_run_without_any_model_call(self):
         self.sign_in()

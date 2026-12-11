@@ -41,7 +41,7 @@ class Login(BaseModel):
 class Submission(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assignment: str = Field(min_length=1, max_length=12000)
-    mode: Literal["discuss", "develop", "audit", "autonomous"]
+    mode: Literal["discuss", "develop", "audit", "autonomous", "assisted"]
     project: str | None = Field(default=None, max_length=64)
     antigravity_model: str | None = Field(default=None, max_length=120)
     codex_model: str | None = Field(default=None, max_length=120)
@@ -59,6 +59,10 @@ class Submission(BaseModel):
 class Authorization(BaseModel):
     model_config = ConfigDict(extra="forbid")
     authorized: StrictBool
+
+
+class TaskAuthorization(Authorization):
+    task: str = Field(min_length=1, max_length=24)
 
 
 def access_key(root):
@@ -297,6 +301,12 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
         if not body.authorized:
             raise HTTPException(403, "Explicit owner authorization is required to resume.")
         return manager.resume(run_id)
+
+    @app.post("/api/runs/{run_id}/tasks/authorize", status_code=202)
+    def authorize_task(run_id: str, body: TaskAuthorization):
+        if not body.authorized:
+            raise HTTPException(403, "Explicit owner authorization is required for this task.")
+        return manager.authorize_task(run_id, body.task)
 
     @app.get("/api/runs/{run_id}/events")
     async def stream_events(run_id: str, request: Request):

@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from agentbridge import Config, History, ROOT, utc_now, workflow
 from bridge_adapters import CANCEL_REQUESTED, child_env
+from bridge_assisted import AssistedSession, prepare_assisted, require_task
 from bridge_autonomous import AutonomousSession, prepare_autonomous
 from bridge_backend import DEFAULT_BACKEND, execution_binding, select_backend, validate_execution
 from bridge_isolation import isolation_readiness
@@ -76,14 +77,15 @@ class ExecutionManager:
         except KeyError:
             result = {}
         timely = not state.get("resumed_at") or result.get("finished_at", "") >= state["resumed_at"]
-        if timely and result.get("outcome") in {"approved", "blocked", "dry_run", "invocation_limit", "audit_findings", "error", "objective_completed"}:
+        if state["mode"] != "assisted" and timely and result.get("outcome") in {
+                "approved", "blocked", "dry_run", "invocation_limit", "audit_findings", "error", "objective_completed"}:
             error = result.get("error") or {}
             state.update(status="cancelled" if error.get("kind") == "cancelled" else "finished",
                          outcome=result["outcome"], ended=utc_now())
         else:
             state.update(status="interrupted", ended=utc_now(),
                          message="The worker stopped before recording a final outcome.")
-            if state["mode"] == "autonomous" and run is not None:
+            if state["mode"] in ("autonomous", "assisted") and run is not None:
                 journal = history.optional(run, "session.json", {})
                 uncertain = set()
                 for call in journal.get("calls", []):
@@ -96,6 +98,12 @@ class ExecutionManager:
                     journal["current_task"] = None
                     write_json(run / "session.json", journal)
                     History(run.parent, run.name, reuse=True).event("worker_interrupted")
+                if state["mode"] == "assisted" and any(row["status"] == "running" for row in journal.get("tasks", {}).values()):
+                    for row in journal["tasks"].values():
+                        if row["status"] == "running":
+                            row.update(status="uncertain", reason="worker_interrupted")
+                    journal["current_task"] = None
+                    write_json(run / "session.json", journal)
         return state
 
     def state(self, run_id):
@@ -179,6 +187,33 @@ class ExecutionManager:
             marker.touch()
             return state | {"status": "cancelling"}
 
+    def authorize_task(self, run_id, task_id):
+        with self.lock:
+            if self.active() or self.engine_busy():
+                raise BusyError("An AgentBridge run is already active.")
+            state = self.state(run_id)
+            if not state or state["mode"] != "assisted" or state["dry_run"] or state["status"] in ACTIVE:
+                raise BusyError("This session cannot accept a task authorization.")
+            folder = job_path(self.root, run_id)
+            with Lease(folder / "worker.lock") as available:
+                if not available:
+                    raise BusyError("The previous session step is still closing.")
+                logged = RunHistory(self.root)
+                require_task(logged.artifact(logged.locate(run_id), "session.json"), task_id)
+                marker = folder / "cancel.request"
+                safe_path(marker)
+                marker.unlink(missing_ok=True)
+                queued = {key: value for key, value in state.items() if key not in ("ended", "outcome", "message")}
+                queued.update(status="queued", assisted_task=task_id, resumed_at=utc_now())
+                write_json(folder / "state.json", queued)
+                write_json(self.private / "active.json", {"id": run_id})
+            try:
+                self.pending[run_id] = self.launch(self.root, run_id)
+            except OSError:
+                write_json(folder / "state.json", state)
+                raise
+            return queued
+
     def resume(self, run_id):
         with self.lock:
             if self.active() or self.engine_busy():
@@ -242,14 +277,16 @@ def run_worker(root, run_id):
                 history_root, worktree_root = Projects(root).locations(payload["settings"])
                 config = Config(**payload["config"])
                 config.validate()
-                resume = state.get("resume_requested", False)
+                task_id = state.get("assisted_task") if payload["mode"] == "assisted" else None
+                resume = state.get("resume_requested", False) or task_id is not None
                 history = History(history_root, run_id, reuse=resume)
                 engineering = None
                 if payload.get("project_config") is not None:
+                    mode = "develop" if payload["mode"] == "assisted" else payload["mode"]
                     project = Projects(root).validate(payload["project"], payload["project_config"],
-                                                      payload["mode"], probe=False,
+                                                      mode, probe=False,
                                                       engine=payload["settings"]["engine"])
-                    engineering = EngineeringRun(project, payload["mode"], Git(find_git()), history,
+                    engineering = EngineeringRun(project, mode, Git(find_git()), history,
                                                  worktree_root, payload.get("base_ref"))
                 if payload["mode"] == "autonomous":
                     if payload.get("execution") != state.get("execution"):
@@ -260,6 +297,10 @@ def run_worker(root, run_id):
                     session = AutonomousSession(root, engineering, config, payload["assignment"], payload["criteria"],
                                                 policy, runtime=runtime)
                     result = session.run(dry_run=payload["dry_run"], resume=resume)
+                elif payload["mode"] == "assisted":
+                    policy = prepare_assisted(engineering.project, payload["assignment"], payload["criteria"], payload["policy"])
+                    session = AssistedSession(root, engineering, config, payload["assignment"], payload["criteria"], policy)
+                    result = session.run(dry_run=payload["dry_run"], task_id=task_id)
                 else:
                     result = workflow(payload["assignment"], config, history, dry_run=payload["dry_run"],
                                       engineering=engineering, review_profile=payload["review_profile"])

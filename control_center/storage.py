@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from agentbridge import AGENTS, History, resolve_config
 from bridge_adapters import TOKEN_FIELDS
+from bridge_assisted import prepare_assisted
 from bridge_autonomous import ProjectMemory, prepare_autonomous
 from bridge_lock import replace_local_file
 from bridge_projects import Git, Project, find_git, relative_path, safe_path, validate_verifiers
@@ -122,7 +123,7 @@ class Projects:
             item = self.list().get(name)
             if item is None:
                 raise ValueError("Select a registered project.")
-            project = self.validate(name, item, mode, probe=False)
+            project = self.validate(name, item, "develop" if mode == "assisted" else mode, probe=False)
         elif name:
             raise ValueError("DISCUSS uses the AgentBridge workspace.")
         options = Namespace(**{key: submission.get(key) for key in (
@@ -132,6 +133,8 @@ class Projects:
         if mode == "autonomous":
             prepare_autonomous(self.root, project, submission["assignment"], submission.get("criteria"),
                                submission.get("policy"))
+        elif mode == "assisted":
+            prepare_assisted(project, submission["assignment"], submission.get("criteria"), submission.get("policy"))
         if not submission["dry_run"]:
             executables = [config.codex_executable]
             if mode != "audit":

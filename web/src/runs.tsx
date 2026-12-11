@@ -69,7 +69,7 @@ export function HistoryPage({ open }: { open: (id: string) => void }) {
           onChange={e => setSearch(e.target.value)} /></label>
         <select aria-label="Filter by mode" value={mode} onChange={e => setMode(e.target.value)}>
           <option value="">All modes</option><option value="discuss">DISCUSS</option><option value="develop">DEVELOP</option>
-          <option value="audit">AUDIT</option><option value="autonomous">AUTONOMOUS</option>
+          <option value="audit">AUDIT</option><option value="assisted">ASSISTED</option><option value="autonomous">AUTONOMOUS</option>
         </select>
         <select aria-label="Filter by project" value={project} onChange={e => setProject(e.target.value)}>
           <option value="">All projects</option>{options((data || []).map(run => run.project)).map(value => <option key={value}>{value}</option>)}</select>
@@ -236,11 +236,16 @@ function Conversation({ messages, running }: { messages: Message[]; running?: Re
   </Panel>
 }
 
-function SessionPlan({ detail }: { detail: Detail }) {
+function SessionPlan({ detail, authorize, submitting }: { detail: Detail; authorize: (task: string) => void; submitting: boolean }) {
   const session = detail.session
   if (!session) return <Panel title="Session plan"><Blank>Waiting for the session to initialize.</Blank></Panel>
+  const pending = Object.values(session.tasks).filter(task => task.status === 'pending').length
+  const next = session.plan?.tasks.find(task => session.tasks[task.id]?.status === 'pending' &&
+    task.dependencies.every(id => session.tasks[id]?.status === 'completed'))
+  const canAuthorize = detail.mode === 'assisted' && Boolean(session.checkpoint) && !isActive(detail.state) &&
+    !detail.state?.dry_run && !session.assessment && !Object.values(session.tasks).some(task => task.status === 'running')
   return <div className="stack">
-    <Panel title="Objective and plan" action={<Badge state={session.outcome ? outcomeLabel('autonomous', session.outcome) : 'running'} />}>
+    <Panel title="Objective and plan" action={<Badge state={session.outcome ? outcomeLabel(detail.mode, session.outcome) : 'running'} />}>
       <div className="panel-body stack">
         <SafeMessage text={session.objective} />
         <ul className="criteria-list">{Object.entries(session.criteria).map(([id, item]) => <li key={id}><code>{id}</code> {item}</li>)}</ul>
@@ -270,10 +275,16 @@ function SessionPlan({ detail }: { detail: Detail }) {
       return <Panel key={task.id} title={task.id + ' · ' + task.title} action={<Badge state={executed?.status} />}>
         <div className="panel-body stack"><SafeMessage text={task.description} />
           <p className="muted">Depends on {task.dependencies.join(', ') || 'none'} · Criteria {task.criteria.join(', ')}</p>
+          {detail.mode === 'assisted' && <p>Authorized paths · <code>{task.paths.join(', ')}</code></p>}
           <p>Manager recommendation · {task.model} · {task.effort} · {task.profile}</p>
           <p>Enforced review · {task.effective_profile}</p>
           {executed?.reason && <p className="warning-text">{human(executed.reason)}</p>}
           {executed?.checkpoint && <p className="mono">Checkpoint {executed.checkpoint}</p>}
+          {canAuthorize && next?.id === task.id && <>
+            <p>Runs this task with its allowed review cycles. The last task includes the final Manager assessment.</p>
+            <Button tone="primary" disabled={submitting || session.remaining_invocations < 2 * pending + 1}
+              onClick={() => authorize(task.id)}>Authorize this task</Button>
+          </>}
         </div>
       </Panel>
     })}
@@ -290,6 +301,7 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
   const [error, setError] = useState('')
   const [tab, setTab] = useState('conversation')
   const [cancelling, setCancelling] = useState(false)
+  const [authorizing, setAuthorizing] = useState(false)
   const [clock, setClock] = useState(Date.now())
   useEffect(() => {
     if (!isActive(detail?.state)) return
@@ -312,13 +324,17 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
       } catch (reason) { if (alive && sequence >= applied) setError((reason as Error).message) }
     }
     void refresh().then(value => {
+      if (alive && value?.mode === 'assisted' && value.session && !isActive(value.state)) setTab('plan')
       if (!alive || !value || (!live && !isActive(value.state)) || (value.state && !isActive(value.state)) || (!value.state && value.result.outcome)) return
       feed = new EventSource('/api' + path + '/events')
       feed.addEventListener('record', (event: MessageEvent) => {
         const next = acceptEvent(cursor, event.lastEventId)
         if (next > cursor) { cursor = next; void refresh() }
       })
-      feed.addEventListener('done', () => { feed?.close(); void refresh() })
+      feed.addEventListener('done', () => {
+        feed?.close()
+        void refresh().then(final => { if (alive && final?.mode === 'assisted') setTab('plan') })
+      })
       feed.onerror = () => { void refresh() }
     })
     return () => { alive = false; feed?.close() }
@@ -342,6 +358,15 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
     } catch (reason) { setError((reason as Error).message) }
     finally { setCancelling(false) }
   }
+  const authorize = async (task: string) => {
+    setAuthorizing(true); setError('')
+    try {
+      await api('/runs/' + id + '/tasks/authorize', 'POST', { task, authorized: true })
+      window.location.hash = 'live/' + id
+      window.location.reload()
+    } catch (reason) { setError((reason as Error).message) }
+    finally { setAuthorizing(false) }
+  }
   return <>
     <Button tone="quiet" onClick={back}><ArrowLeft size={15} /> Back to history</Button>
     <PageTop title={live ? 'Live execution' : 'Run details'} text={detail.assignment || id}
@@ -350,7 +375,7 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
     <ErrorText>{error || detail.result.error?.message || detail.state?.message}</ErrorText>
     <div className="run-actions">
       {detail.assignment && <Button onClick={() => reuse(detail)}>Reuse assignment</Button>}
-      {detail.session?.checkpoint && ['cancelled', 'interrupted'].includes(detail.state?.status || '') &&
+      {detail.mode === 'autonomous' && detail.session?.checkpoint && ['cancelled', 'interrupted'].includes(detail.state?.status || '') &&
         <Button onClick={() => {
           if (window.confirm('Authorize remaining work under the original policy? Prior invocations still count.'))
             void api<Detail['state']>('/runs/' + id + '/resume', 'POST', { authorized: true })
@@ -366,17 +391,17 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
           : detail.session ? Object.keys(detail.session.tasks).length : detail.cycles ?? '—'}</strong>
         <small>{active ? [last?.task, last?.cycle && 'Cycle ' + last.cycle].filter(Boolean).join(' · ') || 'Waiting'
           : detail.config.review_profile || 'Profile not recorded'}</small></div>
-      <div><span>Invocation allowance</span><strong>{detail.result.remaining_invocations
+      <div><span>Invocation allowance</span><strong>{detail.session?.remaining_invocations ?? detail.result.remaining_invocations
         ?? [...detail.events].reverse().find(event => event.remaining_invocations !== undefined)?.remaining_invocations
         ?? detail.config.invocation_limit ?? '—'}</strong><small>calls remaining</small></div>
       <div><span>Final verdict</span><strong>{human(detail.result.final_verdict)}</strong><small>{elapsed == null ? 'Duration unavailable' : elapsed + ' s elapsed'}</small></div>
     </div>
     <div className="tabs" aria-label="Run sections">
-      {['conversation', ...(detail.mode === 'autonomous' ? ['plan'] : []), 'summary', 'timeline', 'agents', 'verification', 'findings', 'changes', 'acceptance'].map(name =>
+      {['conversation', ...(['autonomous', 'assisted'].includes(detail.mode) ? ['plan'] : []), 'summary', 'timeline', 'agents', 'verification', 'findings', 'changes', 'acceptance'].map(name =>
         <button key={name} type="button" aria-pressed={tab === name} onClick={() => setTab(name)}>{name}</button>)}
     </div>
     {tab === 'conversation' && <Conversation messages={detail.conversation || []} running={running} />}
-    {tab === 'plan' && <SessionPlan detail={detail} />}
+    {tab === 'plan' && <SessionPlan detail={detail} authorize={task => void authorize(task)} submitting={authorizing} />}
     {tab === 'summary' && <div className="stack">
       <Panel title="Execution context"><dl className="metadata">
         <div><dt>Started</dt><dd>{displayTime(detail.started)}</dd></div>
