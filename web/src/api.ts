@@ -101,6 +101,15 @@ export type Detail = Run & {
   can_repair_plan?: boolean
   continuation?: { task: string; cycle: number; extra_invocations: number; invocation_limit: number } | null
   collaboration_offer?: CollaborationTurn | null
+  team?: TeamDiscussion | null
+  can_team_step?: boolean
+}
+export type TeamGoal = 'consensus' | 'deliverable'
+export type TeamDiscussion = {
+  goal: TeamGoal | null; revision: number; next_speaker: Agent; invocation_ceiling: number | null; invocations: number
+  proposal: { id: number; author: Agent; summary: string; superseded?: boolean } | null
+  agreements: Agent[]; open_questions: string[]; differences: string[]; needs_input: boolean; in_flight: boolean
+  outcome: string; reason: string | null; conclusion: { summary: string; differences: string[]; reason: string } | null
 }
 export type ThreadSummary = {
   id: string; title: string; project: string | null; archived: boolean; created_at: string; updated_at: string
@@ -123,6 +132,13 @@ export function outcomeLabel(mode: Mode, outcome?: string) {
   if (outcome === 'awaiting_task') return 'Awaiting task authorization'
   if (outcome === 'objective_completed') return 'Objective completed'
   if (outcome === 'discussion_completed') return 'Discussion completed'
+  if (outcome === 'discussion_concluded') return 'Discussion concluded'
+  if (outcome === 'awaiting_authorization') return 'Awaiting authorization'
+  if (outcome === 'awaiting_owner') return 'Awaiting owner input'
+  if (['discussion_stalled', 'discussion_paused'].includes(outcome || '')) return 'Discussion paused'
+  if (outcome === 'discussion_stopped') return 'Discussion stopped'
+  if (outcome === 'discussion_blocked') return 'Discussion blocked'
+  if (outcome === 'invalid_team_message') return 'Partner response rejected'
   if (outcome === 'invocation_limit') return 'Invocation limit reached'
   if (outcome === 'insufficient_allowance') return 'Insufficient allowance for the next complete cycle'
   if (outcome === 'review_cycle_limit') return 'Review cycle limit reached'

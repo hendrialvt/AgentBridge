@@ -22,6 +22,7 @@ from agentbridge import History, REVIEW_PROFILES, ROOT, resolve_config
 from bridge_assisted import can_repair_plan, continuation_offer
 from bridge_backend import DEFAULT_BACKEND
 from bridge_collaborate import collaboration_offer
+from bridge_discussion import RESUMABLE
 from bridge_lock import Lease
 from bridge_models import discover_models
 from bridge_projects import ProjectError, safe_path
@@ -108,6 +109,16 @@ class ConversationRequest(BaseModel):
 class DiscussionRequest(ConversationRequest):
     message: str = Field(min_length=1, max_length=6000)
     recipient: Literal["codex", "antigravity", "team"]
+    team_goal: Literal["consensus", "deliverable"] | None = None
+    invocation_ceiling: int | None = Field(default=None, strict=True, ge=1, le=1000000)
+
+
+class TeamAuthorization(Authorization):
+    action: Literal["continue", "pause", "stop"]
+    revision: int = Field(strict=True, ge=0)
+    instruction: str | None = Field(default=None, max_length=2000)
+    goal: Literal["consensus", "deliverable"] | None = None
+    invocation_ceiling: int | None = Field(default=None, strict=True, ge=1, le=1000000)
 
 
 class ConversationExecution(ConversationRequest):
@@ -361,6 +372,9 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
     def send_message(conversation_id: str, body: DiscussionRequest):
         message, recipient = route_message(body.message, body.recipient)
         entry = {"kind": "discussion", "text": message, "recipient": recipient}
+        options = {"goal": body.team_goal, "invocation_ceiling": body.invocation_ceiling}
+        if recipient != "team" and any(value is not None for value in options.values()):
+            raise ValueError("Team settings apply to Team discussions only.")
 
         def launch(thread, link):
             project = thread["project"]
@@ -369,10 +383,12 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
                 raise ValueError("The conversation project is no longer registered.")
             advisory = {"recipient": recipient, "project": project, "context": discussion_context(thread, history),
                         "project_context": History.redact({"project": project, "instructions": registered.get("instructions", "")[:2000]})}
+            if recipient == "team":
+                advisory["team"] = options
             payload = prepare_submission(Submission(assignment=message, mode="discuss", authorized=True), advisory=advisory)
             manager.start(payload, link=link)
 
-        return conversations.start(conversation_id, body.request_id, entry, entry, launch)
+        return conversations.start(conversation_id, body.request_id, entry | options, entry, launch)
 
     @app.post("/api/conversations/{conversation_id}/runs", status_code=202)
     def start_conversation_run(conversation_id: str, body: ConversationExecution):
@@ -408,7 +424,11 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
             continuation = continuation_offer(details["session"], lambda name: history.optional(folder, name, None))
         collaboration = (collaboration_offer(details.get("session") or {}) if state and state["mode"] == "collaborate"
                          and not state["dry_run"] and state["status"] not in ACTIVE else None)
+        team = details.get("team")
+        can_team_step = bool(team and state and state.get("team") and state["status"] == "finished"
+                             and not team["in_flight"] and team["outcome"] in RESUMABLE)
         return details | {"state": state, "can_repair_plan": repairable, "continuation": continuation,
+                          "can_team_step": can_team_step,
                           "collaboration_offer": collaboration}
 
     @app.get("/api/runs/{run_id}/artifacts/{name}")
@@ -448,6 +468,16 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
         if not body.authorized:
             raise HTTPException(403, "Explicit owner authorization is required for this collaboration step.")
         return manager.authorize_collaboration_step(run_id, body.model_dump(exclude={"authorized"}))
+
+    @app.post("/api/runs/{run_id}/team/authorize", status_code=202)
+    def authorize_team(run_id: str, body: TeamAuthorization):
+        if body.action == "continue" and not body.authorized:
+            raise HTTPException(403, "Explicit owner authorization is required for one more Team call.")
+        if body.goal is not None and not body.instruction:
+            raise ValueError("Explain the change in goal before continuing.")
+        if body.action != "continue" and any(value is not None for value in (body.instruction, body.goal, body.invocation_ceiling)):
+            raise ValueError("Set owner direction or allowance when authorizing a turn.")
+        return manager.authorize_team_step(run_id, body.model_dump(exclude={"authorized"}))
 
     @app.get("/api/runs/{run_id}/events")
     async def stream_events(run_id: str, request: Request):

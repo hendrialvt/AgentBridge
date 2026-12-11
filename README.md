@@ -1,4 +1,4 @@
-# AgentBridge Studio v0.7.1
+# AgentBridge Studio v0.7.2
 
 AgentBridge Studio is a local conversational engineering workspace for Antigravity and Codex on Windows. AgentBridge is the engine behind discussions, scoped implementation, verification, independent review and local Git checkpoints. The original proof of concept remains in `bridge.ps1`.
 
@@ -19,7 +19,17 @@ Get-Content -LiteralPath .\.agentbridge-web\access-key
 
 Keep that file private. The browser uses an HTTP-only, same-site session cookie, and you must sign in again after restarting the server or when the session expires. The server binds to IPv4 loopback and validates Host and Origin. Keep it on the local machine.
 
-Studio opens to **Chat**. Use **New chat** to choose **General** or a registered project. A leading `@Codex`, `@Antigravity` or `@Team` overrides the visible recipient selector. Send authorizes one discussion call for a single agent. Team sends to Antigravity first and, if it completes successfully, to Codex with its proposal. The Team conversation uses up to two calls.
+Studio opens to **Chat**. Use **New chat** to choose **General** or a registered project. A leading `@Codex`, `@Antigravity` or `@Team` overrides the visible recipient selector. Send authorizes one call for a single agent. For Team it authorizes up to two initial calls, Antigravity first, subject to the optional total allowance and earlier stopping conditions. If discussion needs another turn, **Authorize Codex** or **Authorize Antigravity** approves exactly one call in the same discussion.
+
+### Team discussion
+
+The Team options let the owner request a shared conclusion or a deliverable such as separate opinions or a comparison. **Follow the request** lets the first partner interpret the objective in its ordinary turn. If that choice misses the intent, clarify the goal inline before authorizing the next turn. Team exchanges stop at a conclusion, owner question, material blocker, repeated lack of progress, provider or contract failure, the optional invocation allowance, or an owner action. There is no preset discussion round limit.
+
+Each response contains Markdown prose in `summary` with a goal, intent, proposal reference (`basis`), open questions and material differences. The intent can be `propose`, `respond`, `question`, `disagree`, `agree`, `conclude`, `ask_owner` or `blocked`. The raw envelope is available in Technical details. The conversation shows the prose. Codex receives a dedicated discussion schema. Antigravity follows the same prompt contract, and Studio validates both outputs locally.
+
+A material proposal gets a new number and replaces prior agreement. Its author supports it when no material issues are listed. The other partner must explicitly endorse that exact proposal in full. Partial agreement and ordinary acknowledgements do not count. A non-consensus deliverable can end once both partners contribute and one supplies the requested conclusion with no open completion questions. A partner can also explicitly accept an already complete deliverable. Studio preserves the reported differences. The conclusion comes from those turns and creates no engineering approval or checkpoint.
+
+At a completed turn boundary the owner can pause, stop, clarify a choice, or explicitly change the total allowance when authorizing the next call. Owner direction is saved in the conversation and invalidates existing agreement. Refreshing Studio restores the proposal, questions, next speaker and used calls. An interrupted worker with an uncertain turn stays blocked from continuation.
 
 General discussions use a temporary working directory with no project files. For Codex, Studio initializes an empty Git repository there to pass the CLI's working-directory check. Project discussions add the registered project name, written instructions and model defaults. Agents receive a bounded excerpt of earlier Studio discussion messages. Discussion creates no project worktree and authorizes no repository edits. Codex uses read-only mode with shell and web tools disabled through the existing adapter settings. Antigravity uses plan mode with native terminal sandboxing. Desktop-account file and credential access remains possible, and cancellation can miss detached processes.
 
@@ -36,7 +46,7 @@ The dashboard permits one active run and shares the live-execution lock with the
 ### Manual Studio check
 
 1. Start Studio and sign in. Create and rename a General chat, refresh the tab, then archive and restore it from the sidebar.
-2. Choose a registered disposable project and open a project chat. Check each recipient and verify that a leading mention changes the displayed recipient and call count. When ready to spend provider quota, send a short discussion question. Check the conversation, usage and raw reply in **Technical details**.
+2. Choose a registered disposable project and open a project chat. Check each recipient and verify that a leading mention changes the displayed recipient and initial call allowance. When ready to spend provider quota, ask Team to reach a shared conclusion about organizing decisions in a local Markdown file. If the partners differ, check the current proposal and next speaker, pause and reload, then authorize that speaker. Check the conclusion or outstanding differences and the cumulative usage in **Technical details**.
 3. Open **Engineering objective** from that chat. Enter a small objective and explicit acceptance criteria and run a dry run. For a separately authorized live run, inspect each proposed turn, scope and remaining allowance before using its inline authorization button.
 4. At mobile width, open the sidebar, return to the thread and check that messages and fenced code remain readable. Shift+Enter adds a new line on desktop. On touch layouts, use **Send**.
 

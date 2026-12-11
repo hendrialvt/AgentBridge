@@ -14,6 +14,7 @@ from bridge_assisted import AssistedSession, can_repair_plan, continuation_offer
 from bridge_autonomous import AutonomousSession, prepare_autonomous
 from bridge_backend import DEFAULT_BACKEND, execution_binding, select_backend, validate_execution
 from bridge_collaborate import CollaborationSession, prepare_collaboration, require_collaboration_step
+from bridge_discussion import RESUMABLE, require_team_step
 from bridge_isolation import isolation_readiness
 from bridge_lock import Lease
 from bridge_projects import EngineeringRun, Git, Project, ProjectError, find_git, safe_path
@@ -78,15 +79,31 @@ class ExecutionManager:
         except KeyError:
             result = {}
         timely = not state.get("resumed_at") or result.get("finished_at", "") >= state["resumed_at"]
-        if state["mode"] not in {"assisted", "collaborate"} and timely and result.get("outcome") in {
+        outcomes = {
                 "approved", "blocked", "dry_run", "invocation_limit", "audit_findings", "error", "objective_completed",
-                "discussion_completed"}:
+                "discussion_completed"}
+        if state.get("team"):
+            outcomes |= RESUMABLE | {"discussion_concluded", "discussion_blocked", "discussion_stopped"}
+            journal = history.optional(run, "team.json", {}) if run is not None else {}
+            revision = result.get("team_revision")
+            authorized_revision = state.get("team_step", {}).get("revision", -1)
+            timely = (timely and isinstance(revision, int) and revision == journal.get("revision")
+                      and revision > authorized_revision and not journal.get("in_flight"))
+        if state["mode"] not in {"assisted", "collaborate"} and timely and result.get("outcome") in outcomes:
             error = result.get("error") or {}
             state.update(status="cancelled" if error.get("kind") == "cancelled" else "finished",
                          outcome=result["outcome"], ended=utc_now())
         else:
             state.update(status="interrupted", ended=utc_now(),
                          message="The worker stopped before recording a final outcome.")
+            if state.get("team") and run is not None:
+                journal = history.optional(run, "team.json", {})
+                if journal.get("in_flight"):
+                    for call in journal["calls"]:
+                        if call["status"] == "started":
+                            call["status"] = "uncertain"
+                    write_json(run / "team.json", journal)
+                    History(run.parent, run.name, reuse=True).event("worker_interrupted")
             if state["mode"] == "collaborate" and run is not None:
                 journal = history.optional(run, "session.json", {})
                 if journal.get("collaboration", {}).get("in_flight"):
@@ -177,6 +194,8 @@ class ExecutionManager:
             }
             if "execution" in payload:
                 state["execution"] = payload["execution"]
+            if payload.get("studio_discussion", {}).get("team") is not None:
+                state["team"] = True
             if link is not None:
                 link(state)
             write_json(folder / "request.json", payload)
@@ -212,22 +231,29 @@ class ExecutionManager:
     def authorize_collaboration_step(self, run_id, approval):
         return self.authorize_step(run_id, "collaborate", collaboration=approval)
 
-    def authorize_step(self, run_id, mode, *, task_id=None, continuation=None, collaboration=None):
+    def authorize_team_step(self, run_id, step):
+        return self.authorize_step(run_id, "discuss", team=step)
+
+    def authorize_step(self, run_id, mode, *, task_id=None, continuation=None, collaboration=None, team=None):
         with self.lock:
             if self.active() or self.engine_busy():
                 raise BusyError("An AgentBridge run is already active.")
             state = self.state(run_id)
             if not state or state["mode"] != mode or state["dry_run"] or state["status"] in ACTIVE:
                 raise BusyError("This session cannot accept another turn authorization.")
+            if team is not None and (not state.get("team") or state["status"] != "finished"):
+                raise BusyError("Only a recorded Team discussion can accept another turn.")
             folder = job_path(self.root, run_id)
             with Lease(folder / "worker.lock") as available:
                 if not available:
                     raise BusyError("The previous session step is still closing.")
                 logged = RunHistory(self.root)
                 run = logged.locate(run_id)
-                journal = logged.artifact(run, "session.json")
+                journal = logged.artifact(run, "team.json" if team is not None else "session.json")
                 approval = None
-                if collaboration is not None:
+                if team is not None:
+                    require_team_step(journal, team)
+                elif collaboration is not None:
                     require_collaboration_step(journal, collaboration)
                 elif continuation is not None:
                     approval = continuation_offer(journal, lambda name: logged.optional(run, name, None))
@@ -245,6 +271,8 @@ class ExecutionManager:
                 queued.update(status="queued", assisted_task=task_id,
                               assisted_repair=mode == "assisted" and task_id is None and approval is None,
                               assisted_continuation=approval, collaboration_step=collaboration, resumed_at=utc_now())
+                if team is not None:
+                    queued["team_step"] = team
                 write_json(folder / "state.json", queued)
                 write_json(self.private / "active.json", {"id": run_id})
             try:
@@ -321,7 +349,8 @@ def run_worker(root, run_id):
                 repair = payload["mode"] == "assisted" and state.get("assisted_repair") is True
                 continuation = state.get("assisted_continuation") if payload["mode"] == "assisted" else None
                 collaboration = state.get("collaboration_step") if payload["mode"] == "collaborate" else None
-                resume = state.get("resume_requested", False) or task_id is not None or repair or bool(continuation or collaboration)
+                team_step = state.get("team_step") if state.get("team") else None
+                resume = state.get("resume_requested", False) or task_id is not None or repair or bool(continuation or collaboration or team_step)
                 history = History(history_root, run_id, reuse=resume)
                 engineering = None
                 if payload.get("project_config") is not None:
@@ -357,7 +386,8 @@ def run_worker(root, run_id):
                     if advisory is not None and (payload["mode"] != "discuss" or engineering is not None):
                         raise ValueError("Invalid Studio discussion request.")
                     result = workflow(payload["assignment"], config, history, dry_run=payload["dry_run"],
-                                      engineering=engineering, review_profile=payload["review_profile"], advisory=advisory)
+                                      engineering=engineering, review_profile=payload["review_profile"], advisory=advisory,
+                                      discussion_step=team_step)
                 error = result.get("error") or {}
                 state.update(status="cancelled" if error.get("kind") == "cancelled" else "finished",
                              outcome=result["outcome"])

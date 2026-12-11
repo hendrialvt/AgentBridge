@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowUp, FolderGit2, MessageSquare, Pencil, Plus } from 'lucide-react'
-import { api, displayTime, recipients, useLoad, type Project, type Recipient, type Thread, type ThreadEntry,
+import { api, displayTime, recipients, useLoad, type Project, type Recipient, type TeamGoal, type Thread, type ThreadEntry,
   type ThreadSummary } from './api'
 import { mentionRecipient } from './conversation'
 import { Workspace } from './forms'
@@ -65,7 +65,8 @@ export function NewChat({ projects, selected, open }: { projects: string[]; sele
   </div>
 }
 
-type Pending = { request_id: string; message: string; recipient: Recipient }
+type Pending = { request_id: string; message: string; recipient: Recipient
+  team_goal?: TeamGoal | null; invocation_ceiling?: number | null }
 
 function loadPending(id: string): Pending | null {
   try { return JSON.parse(sessionStorage.getItem('studio-pending-' + id) || 'null') as Pending | null }
@@ -96,6 +97,8 @@ function ChatThread({ initial, projectArchived, changed }: { initial: Thread; pr
   if (pending.current && initial.entries.some(entry => entry.request_id === pending.current?.request_id)) pending.current = null
   const [draft, setDraft] = useState(pending.current?.message || '')
   const [recipient, setRecipient] = useState<Recipient>(pending.current?.recipient || 'codex')
+  const [teamGoal, setTeamGoal] = useState<TeamGoal | ''>(pending.current?.team_goal || '')
+  const [ceiling, setCeiling] = useState(String(pending.current?.invocation_ceiling ?? ''))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const submitting = useRef(false)
@@ -127,9 +130,17 @@ function ChatThread({ initial, projectArchived, changed }: { initial: Thread; pr
   const send = async () => {
     const message = draft.trim()
     if (submitting.current || !message || locked) return
+    const invocationCeiling = actualRecipient === 'team' && ceiling ? Number(ceiling) : null
+    const goal = actualRecipient === 'team' && teamGoal ? teamGoal : null
+    if (invocationCeiling !== null && (!Number.isInteger(invocationCeiling) || invocationCeiling < 1 || invocationCeiling > 1000000)) {
+      setError('Enter a whole-number allowance from 1 to 1,000,000.')
+      return
+    }
     submitting.current = true
     const request = pending.current?.message === message && pending.current.recipient === actualRecipient
-      ? pending.current : { message, recipient: actualRecipient, request_id: crypto.randomUUID().replaceAll('-', '') }
+      && (pending.current.team_goal ?? null) === goal && (pending.current.invocation_ceiling ?? null) === invocationCeiling
+      ? pending.current : { message, recipient: actualRecipient, team_goal: goal, invocation_ceiling: invocationCeiling,
+        request_id: crypto.randomUUID().replaceAll('-', '') }
     pending.current = request
     savePending(thread.id, request)
     setError(''); setBusy(true)
@@ -195,7 +206,18 @@ function ChatThread({ initial, projectArchived, changed }: { initial: Thread; pr
           <Button tone="primary" type="submit" disabled={busy || !draft.trim()} aria-label="Send message" title="Send message">
             <ArrowUp size={17} /> {busy ? 'Sending…' : 'Send'}</Button>
         </div>
-        <p className="composer-note">Send authorizes {actualRecipient === 'team' ? 'up to two discussion calls' : 'one discussion call'}.
+        {actualRecipient === 'team' && <details className="team-options"><summary>Team discussion options</summary>
+          <div className="form-grid">
+            <Field label="Discussion goal"><select value={teamGoal} disabled={busy} onChange={e => setTeamGoal(e.target.value as TeamGoal | '')}>
+              <option value="">Follow the request</option><option value="consensus">Reach a shared conclusion</option>
+              <option value="deliverable">Provide the requested deliverable</option>
+            </select></Field>
+            <Field label="Optional total invocation allowance"><input type="number" min={1} max={1000000}
+              placeholder="No ceiling" value={ceiling} disabled={busy} onChange={e => setCeiling(e.target.value)} /></Field>
+          </div></details>}
+        <p className="composer-note">Send authorizes {actualRecipient === 'team'
+          ? ceiling === '1' ? 'one discussion call. Further turns require approval' : 'up to two discussion calls. Further turns require approval'
+          : 'one discussion call'}.
           {actualRecipient !== 'codex' && ' Antigravity uses plan mode with native terminal sandboxing. Desktop-account file access remains possible.'}
           {' '}Use @Codex, @Antigravity or @Team to address a message.</p>
       </form>}

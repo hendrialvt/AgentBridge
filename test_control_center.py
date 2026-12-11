@@ -29,6 +29,11 @@ REAL_ANTIGRAVITY_RUN = AntigravityAdapter.run
 REAL_CODEX_RUN = CodexAdapter.run
 
 
+def team_message(intent, summary, *, basis=0, goal="consensus", questions=(), differences=()):
+    return {"intent": intent, "summary": summary, "basis": basis, "goal": goal,
+            "open_questions": list(questions), "differences": list(differences)}
+
+
 class ControlCenterTests(unittest.TestCase):
     def setUp(self):
         parent = ROOT / "runs"
@@ -277,14 +282,23 @@ class ControlCenterTests(unittest.TestCase):
                 git = Git(find_git())
                 self.assertEqual(git.text(cwd, "rev-parse", "--is-inside-work-tree"), "true")
                 self.assertTrue(git.clean(cwd))
-                self.assertEqual([path.name for path in cwd.iterdir()], [".git"])
+                self.assertTrue((cwd / ".git").is_dir())
                 self.assertIn("read-only", argv)
                 self.assertIn("shell_tool", argv)
                 self.assertNotIn("--skip-git-repo-check", argv)
-                self.assertNotIn("--output-schema", argv)
                 prompt = stdin.decode("utf-8")
+                if '"current_basis"' in prompt:
+                    schema_path = Path(argv[argv.index("--output-schema") + 1])
+                    schema = read_json(schema_path)
+                    self.assertIn("open_questions", schema["required"])
+                    self.assertNotIn("verdict", schema["properties"])
+                    answer = json.dumps(team_message("agree", "Support the design.", basis=1))
+                else:
+                    self.assertEqual([path.name for path in cwd.iterdir()], [".git"])
+                    self.assertNotIn("--output-schema", argv)
+                    answer = "Codex **advice**"
                 output = "\n".join(json.dumps(event) for event in [
-                    {"type": "item.completed", "item": {"type": "agent_message", "text": "Codex **advice**"}},
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": answer}},
                     {"type": "turn.completed", "usage": {"input_tokens": 7}},
                 ])
                 calls.append("codex")
@@ -294,12 +308,14 @@ class ControlCenterTests(unittest.TestCase):
                 self.assertIn("--sandbox", argv)
                 self.assertNotIn("--conversation", argv)
                 prompt = argv[-1]
-                output = json.dumps({"status": "SUCCESS", "response": "Antigravity advice"})
+                answer = (json.dumps(team_message("propose", "Use a local queue."))
+                          if '"current_basis"' in prompt else "Antigravity advice")
+                output = json.dumps({"status": "SUCCESS", "response": answer})
                 calls.append("antigravity")
             self.assertIn("Do not use tools", prompt)
             self.assertIn("queue design", prompt)
             self.assertNotIn("unused", prompt)
-            if len(calls) > 1:
+            if len(calls) == 2:
                 self.assertIn("skip repository edits", prompt)
             return Response(exit_code=0), output.encode("utf-8"), b""
 
@@ -325,7 +341,7 @@ class ControlCenterTests(unittest.TestCase):
                 run_worker(self.root, run_id)
                 run_worker(self.root, run_id)
                 details = self.client.get(f"/api/runs/{run_id}").json()
-                self.assertEqual(details["result"]["outcome"], "discussion_completed")
+                self.assertEqual(details["result"]["outcome"], "discussion_concluded" if index == 3 else "discussion_completed")
                 self.assertEqual(details["project"], "design")
                 self.assertIsNone(details["result"]["usage"]["codex"]["output_tokens"])
                 self.assertFalse(any(event["event"] == "worktree_created" for event in details["events"]))
@@ -336,6 +352,227 @@ class ControlCenterTests(unittest.TestCase):
                     self.assertNotIn("id: 1\n", events)
         self.assertEqual(calls, ["codex", "antigravity", "antigravity", "codex"])
         self.assertEqual(self.launch.call_count, 3)
+
+    def start_team(self, **options):
+        thread = self.client.post("/api/conversations", headers=MUTATION, json={"title": "Team discussion"}).json()
+        message_path = f"/api/conversations/{thread['id']}/messages"
+        request = {"request_id": "e" * 32, "message": "@Team, discuss a Markdown memory architecture",
+                   "recipient": "team"} | options
+        started = self.client.post(message_path, headers=MUTATION, json=request)
+        self.assertEqual(started.status_code, 202, started.text)
+        self.assertEqual(self.client.post(message_path, headers=MUTATION, json=request).json(), started.json())
+        return started.json()["run_id"]
+
+    def team_transport(self, *responses):
+        self.agy.side_effect = REAL_ANTIGRAVITY_RUN
+        self.codex.side_effect = REAL_CODEX_RUN
+        remaining = iter(responses)
+
+        def dispatch(argv, cwd, timeout, stdin):
+            provider, message = next(remaining)
+            if provider == "antigravity":
+                self.assertIsNone(stdin)
+                self.assertIn("plan", argv)
+                prompt = argv[-1].removeprefix("--print=")
+            else:
+                self.assertIn("--output-schema", argv)
+                schema = read_json(Path(argv[argv.index("--output-schema") + 1]))
+                self.assertIn("basis", schema["required"])
+                self.assertNotIn("verdict", schema["required"])
+                self.assertIn("read-only", argv)
+                prompt = stdin.decode()
+            self.assertIn('"objective": "discuss a Markdown memory architecture"', prompt)
+            self.assertIn('"example":', prompt)
+            if isinstance(message, Response):
+                return message, b"", b""
+            text = json.dumps(message)
+            if provider == "antigravity":
+                out = json.dumps({"status": "SUCCESS", "response": text, "usage": {"input_tokens": 5}})
+            else:
+                out = "\n".join(json.dumps(data) for data in [
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+                    {"type": "turn.completed", "usage": {"input_tokens": 10}},
+                ])
+            return Response(exit_code=0), out.encode(), b""
+
+        return patch("bridge_adapters.run_process", side_effect=dispatch)
+
+    def test_team_markdown_revisions_need_authorized_turns_and_current_full_agreement(self):
+        self.sign_in()
+        messages = [
+            ("antigravity", team_message("propose", "Keep one Markdown file per project.")),
+            ("codex", team_message("propose", "Split the files and add a shared SQLite decision index.")),
+            ("antigravity", team_message("respond", "I support separate files only.", basis=2,
+                                         differences=["SQLite would complicate offline merges."])),
+            ("codex", team_message("propose", "Use separate Markdown files and a generated, disposable text index.")),
+            ("antigravity", team_message("agree", "I support the revised files and index.", basis=4)),
+        ]
+        with self.team_transport(*messages) as transport:
+            run_id = self.start_team(team_goal="consensus")
+            endpoint = "/api/runs/" + run_id
+            run_worker(self.root, run_id)
+            pending = self.client.get(endpoint).json()
+            self.assertEqual(transport.call_count, 2)
+            self.assertEqual(pending["team"]["agreements"], ["codex"])
+            for ordinal in (3, 4, 5):
+                self.assertTrue(pending["can_team_step"])
+                self.assertIsNone(pending["team"]["conclusion"])
+                revision = pending["team"]["revision"]
+                step = {"action": "continue", "revision": revision, "authorized": True}
+                self.assertEqual(self.client.post(endpoint + "/team/authorize", headers=MUTATION,
+                                                 json=step | {"authorized": False}).status_code, 403)
+                accepted = self.client.post(endpoint + "/team/authorize", headers=MUTATION, json=step)
+                self.assertEqual(accepted.status_code, 202, accepted.text)
+                self.assertEqual(self.client.post(endpoint + "/team/authorize", headers=MUTATION, json=step).status_code, 409)
+                run_worker(self.root, run_id)
+                pending = self.client.get(endpoint).json()
+                self.assertEqual(transport.call_count, ordinal)
+                self.assertEqual(pending["team"]["invocations"], ordinal)
+                if ordinal == 3:
+                    self.assertEqual(pending["team"]["agreements"], ["codex"])
+                    self.assertTrue(pending["team"]["differences"])
+                if ordinal == 4:
+                    self.assertEqual(pending["team"]["proposal"]["id"], 4)
+                    self.assertEqual(pending["team"]["agreements"], ["codex"])
+                    self.assertEqual(self.client.post(endpoint + "/team/authorize", headers=MUTATION, json=step).status_code, 400)
+            self.assertEqual(pending["result"]["outcome"], "discussion_concluded")
+            self.assertEqual(pending["team"]["conclusion"]["summary"], messages[3][1]["summary"])
+            self.assertEqual(pending["result"]["usage"]["codex"]["input_tokens"], 20)
+            self.assertIsNone(pending["result"]["final_verdict"])
+            self.assertFalse(pending["can_team_step"])
+            self.assertFalse(pending["acceptance"])
+            self.assertFalse(any(event["event"] == "worktree_created" for event in pending["events"]))
+            self.assertEqual([row["text"] for row in pending["conversation"] if row["participant"] in {"codex", "antigravity"}],
+                             [message["summary"] for _, message in messages])
+            self.assertIn(b"I support separate files only", transport.call_args_list[3].args[3])
+
+    def test_team_deliverable_preserves_material_differences_without_consensus(self):
+        with self.team_transport(
+            ("antigravity", team_message("disagree", "Prefer plain Markdown for easy review.", goal="deliverable",
+                                         differences=["Antigravity prefers inline text over a generated index."])),
+            ("codex", team_message("conclude", "Compare inline text and a generated index: trade portability for search speed.",
+                                    goal="deliverable")),
+        ):
+            self.sign_in()
+            run_id = self.start_team(team_goal="deliverable")
+            run_worker(self.root, run_id)
+            result = self.client.get("/api/runs/" + run_id).json()
+        self.assertEqual(result["result"]["outcome"], "discussion_concluded")
+        self.assertEqual(result["team"]["invocations"], 2)
+        self.assertEqual(len(result["team"]["agreements"]), 1)
+        self.assertIn("Antigravity prefers inline text", result["team"]["conclusion"]["differences"][0])
+
+    def test_team_can_accept_an_already_complete_deliverable(self):
+        summary = "Markdown favors portability. SQLite favors querying."
+        with self.team_transport(
+            ("antigravity", team_message("conclude", summary, goal="deliverable")),
+            ("codex", team_message("agree", "This comparison answers the question.", goal="deliverable", basis=1)),
+        ) as transport:
+            self.sign_in()
+            run_id = self.start_team(team_goal="deliverable")
+            run_worker(self.root, run_id)
+            result = self.client.get("/api/runs/" + run_id).json()
+        self.assertEqual(result["team"]["conclusion"]["summary"], summary)
+        self.assertEqual(result["result"]["outcome"], "discussion_concluded")
+        self.assertEqual(transport.call_count, 2)
+
+    def test_team_clarification_pause_resume_and_explicit_budget(self):
+        self.sign_in()
+        with self.team_transport(
+            ("antigravity", team_message("ask_owner", "Should memory be portable?", questions=["Is there a sync requirement?"])),
+            ("codex", team_message("propose", "Use Markdown with portable relative links.")),
+        ) as transport:
+            run_id = self.start_team(invocation_ceiling=1)
+            endpoint = "/api/runs/" + run_id
+            run_worker(self.root, run_id)
+            waiting = self.client.get(endpoint).json()["team"]
+            self.assertEqual(waiting["outcome"], "awaiting_owner")
+            self.assertEqual(transport.call_count, 1)
+            step = {"revision": waiting["revision"], "authorized": True, "action": "continue"}
+            self.assertEqual(self.client.post(endpoint + "/team/authorize", headers=MUTATION, json=step).status_code, 400)
+            step["instruction"] = "It must be portable."
+            self.assertEqual(self.client.post(endpoint + "/team/authorize", headers=MUTATION, json=step).status_code, 400)
+            paused = self.client.post(endpoint + "/team/authorize", headers=MUTATION, json={
+                "revision": waiting["revision"], "authorized": False, "action": "pause"})
+            self.assertEqual(paused.status_code, 202, paused.text)
+            run_worker(self.root, run_id)
+            saved = self.client.get(endpoint).json()["team"]
+            self.assertEqual(saved["outcome"], "discussion_paused")
+            self.assertEqual(saved["next_speaker"], "codex")
+            self.assertTrue(saved["needs_input"])
+            self.assertEqual(transport.call_count, 1)
+            step.update(revision=saved["revision"], invocation_ceiling=2)
+            self.assertEqual(self.client.post(endpoint + "/team/authorize", headers=MUTATION, json=step).status_code, 202)
+            run_worker(self.root, run_id)
+            exhausted = self.client.get(endpoint).json()
+            self.assertEqual(exhausted["team"]["outcome"], "invocation_limit")
+            self.assertTrue(any(message.get("text") == step["instruction"] for message in exhausted["conversation"]))
+            self.assertIn(b"It must be portable.", transport.call_args.args[3])
+            self.assertEqual(exhausted["result"]["remaining_invocations"], 0)
+            stopped = self.client.post(endpoint + "/team/authorize", headers=MUTATION, json={
+                "revision": exhausted["team"]["revision"], "authorized": False, "action": "stop"})
+            self.assertEqual(stopped.status_code, 202, stopped.text)
+            run_worker(self.root, run_id)
+            self.assertEqual(self.client.get(endpoint).json()["team"]["outcome"], "discussion_stopped")
+            self.assertEqual(transport.call_count, 2)
+
+    def test_team_stalls_after_repeated_non_progress(self):
+        self.sign_in()
+        with self.team_transport(
+            ("antigravity", team_message("respond", "Still considering this.")),
+            ("codex", team_message("respond", "Nothing material to add.")),
+        ) as transport:
+            run_id = self.start_team()
+            run_worker(self.root, run_id)
+            result = self.client.get("/api/runs/" + run_id).json()
+        self.assertEqual(result["team"]["outcome"], "discussion_stalled")
+        self.assertTrue(result["team"]["needs_input"])
+        self.assertIsNone(result["team"]["conclusion"])
+        self.assertEqual(transport.call_count, 2)
+
+    def test_team_invalid_or_failed_partner_cannot_conclude(self):
+        self.sign_in()
+        failed = Response(exit_code=1)
+        failed.fail("timeout", "The fixture timed out.")
+        for bad, expected in ((team_message("agree", "Looks good", basis=9), "invalid_team_message"), (failed, "timeout")):
+            with self.subTest(expected=expected), self.team_transport(
+                ("antigravity", team_message("propose", "Organize memory by project.")), ("codex", bad)
+            ) as transport:
+                run_id = self.start_team()
+                run_worker(self.root, run_id)
+                result = self.client.get("/api/runs/" + run_id).json()
+                self.assertEqual(result["result"]["error"]["kind"], expected)
+                self.assertFalse(result["can_team_step"])
+                self.assertIsNone(result["team"]["conclusion"])
+                self.assertIsNone(next(row for row in result["conversation"] if row["participant"] == "codex")["text"])
+                self.assertEqual(transport.call_count, 2)
+
+    def test_team_restart_never_replays_an_interrupted_turn(self):
+        self.sign_in()
+        with self.team_transport(("antigravity", team_message("propose", "Use Markdown files."))) as transport:
+            run_id = self.start_team(invocation_ceiling=1)
+            run_worker(self.root, run_id)
+            restarted = ExecutionManager(self.root, self.launch)
+            self.assertEqual(restarted.state(run_id)["outcome"], "invocation_limit")
+            self.assertEqual(self.launch.call_count, 1)
+            endpoint = "/api/runs/" + run_id
+            saved = self.client.get(endpoint).json()["team"]
+            started = self.client.post(endpoint + "/team/authorize", headers=MUTATION, json={
+                "revision": saved["revision"], "action": "continue", "authorized": True, "invocation_ceiling": 2})
+            self.assertEqual(started.status_code, 202, started.text)
+            folder = self.root / "runs" / run_id
+            journal = read_json(folder / "team.json")
+            journal["in_flight"] = True
+            journal["calls"].append({"agent": "codex", "status": "started", "usage": {}})
+            write_json(folder / "team.json", journal)
+            # A new process finds a reserved provider call with no final result.
+            recovered = restarted.state(run_id)
+            self.assertEqual(recovered["status"], "interrupted")
+            self.assertEqual(read_json(folder / "team.json")["calls"][-1]["status"], "uncertain")
+            run_worker(self.root, run_id)
+            self.assertFalse(self.client.get(endpoint).json()["can_team_step"])
+            self.assertEqual(transport.call_count, 1)
+            self.assertEqual(self.launch.call_count, 2)
 
     def test_studio_codex_failure_records_sanitized_diagnostics(self):
         self.sign_in()

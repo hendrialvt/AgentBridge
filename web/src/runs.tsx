@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowLeft, ArrowRight, Check, CircleStop, Clock3, Code2, Copy, Cpu, GitFork, ListChecks, Search, Sparkles, Terminal } from 'lucide-react'
 import { agents, api, count, counters, displayTime, human, isActive, outcomeLabel, useLoad,
-  type Counts, type Detail, type Message, type Overview, type RecordedEvent, type Run, type Usage, type UsageRow } from './api'
+  type Counts, type Detail, type Message, type Overview, type RecordedEvent, type Run, type TeamGoal, type Usage, type UsageRow } from './api'
 import { acceptEvent, markdownBlocks, safeInline, splitDiff } from './conversation'
 import { Badge, Blank, Button, ErrorText, Field, NewAssignment, PageTop, Panel, RunTable, TokenList } from './ui'
 
@@ -121,7 +121,7 @@ function Timeline({ events }: { events: RecordedEvent[] }) {
 type Finding = { severity: string; blocking: boolean; blocking_basis?: string; description: string; recommended_correction: string }
 type Review = { verdict: string; summary: string; findings: Finding[] }
 type Verification = { argv: string[]; cwd: string; exit_code: number | null; duration_seconds: number; stdout: string; stderr: string; error?: { message: string } }
-type AgentRecord = { text?: string | null; error?: { message: string }; exit_code?: number | null; duration_seconds?: number; usage?: Counts;
+type AgentRecord = { text?: string | null; error?: { kind?: string; message: string }; exit_code?: number | null; duration_seconds?: number; usage?: Counts;
   diagnostics?: { cwd: string; argv: string[]; stdout: string; stderr: string; truncated: boolean } }
 type Change = { path: string; kinds: string[]; allowed: boolean }
 
@@ -179,6 +179,8 @@ function Artifact({ id, name }: { id: string; name: string }) {
     <p className="muted">{agent.error ? 'Invocation failed' : 'Agent response'} · Exit code {agent.exit_code ?? 'unknown'} · {agent.duration_seconds ?? 'Unknown'} s</p>
     {agent.error && <ErrorText>{agent.error.message}</ErrorText>}
     {!agent.error && agent.text ? <p className="agent-copy">{agent.text}</p> : <p className="muted">No final response recorded.</p>}
+    {agent.text && agent.error?.kind === 'invalid_team_message' && <details><summary>Rejected control response</summary>
+      <pre className="log-block">{agent.text}</pre></details>}
     <TokenList usage={agent.usage} />
     {agent.diagnostics && <details>
       <summary>Sanitized CLI diagnostics</summary>
@@ -369,6 +371,7 @@ export function RunPage({ id, live, back, reuse, embedded }: {
   const [authorizing, setAuthorizing] = useState(false)
   const [ownerInstruction, setOwnerInstruction] = useState('')
   const [newCeiling, setNewCeiling] = useState('')
+  const [teamGoal, setTeamGoal] = useState<TeamGoal | ''>('')
   const [revision, setRevision] = useState(0)
   const [showTechnical, setShowTechnical] = useState(false)
   const submitting = useRef(false)
@@ -421,6 +424,7 @@ export function RunPage({ id, live, back, reuse, embedded }: {
   const outcome = outcomeLabel(detail.mode, detail.result.error?.kind || detail.result.outcome || detail.state?.status)
   const running = active && last?.event === 'agent_started' ? last : undefined
   const collaboration = detail.session?.collaboration
+  const team = detail.team
   const offer = detail.collaboration_offer
   const calls = detail.session?.calls.length ?? 0
   const requiresInstruction = ['stalled', 'awaiting_clarification', 'collaboration_blocked'].includes(detail.result.outcome || '')
@@ -465,10 +469,67 @@ export function RunPage({ id, live, back, reuse, embedded }: {
     } catch (reason) { setError((reason as Error).message) }
     finally { submitting.current = false; setAuthorizing(false) }
   }
+  const authorizeTeam = async (action: 'continue' | 'pause' | 'stop') => {
+    if (!team || submitting.current) return
+    submitting.current = true
+    setAuthorizing(true); setError('')
+    try {
+      await api('/runs/' + id + '/team/authorize', 'POST', {
+        action, revision: team.revision, authorized: action === 'continue',
+        instruction: action === 'continue' ? ownerInstruction.trim() || null : null,
+        goal: action === 'continue' ? teamGoal || null : null,
+        invocation_ceiling: action === 'continue' && newCeiling ? Number(newCeiling) : null,
+      })
+      setOwnerInstruction(''); setNewCeiling(''); setTeamGoal('')
+      setRevision(value => value + 1)
+    } catch (reason) { setError((reason as Error).message) }
+    finally { submitting.current = false; setAuthorizing(false) }
+  }
+  const teamRemaining = team?.invocation_ceiling == null ? null : team.invocation_ceiling - team.invocations
+  const teamPanel = team && <Panel title={team.conclusion ? 'Discussion conclusion' : 'Team discussion'}>
+    <div className="panel-body stack">
+      {!active && (detail.state?.status === 'interrupted'
+        ? <p>The worker was interrupted. Any uncertain call stays recorded.</p> : team.reason && <p>{team.reason}</p>)}
+      {team.conclusion && <SafeMessage text={team.conclusion.summary} />}
+      <p>{team.invocations} provider {team.invocations === 1 ? 'call' : 'calls'}
+        {teamRemaining !== null ? ` · ${teamRemaining} remaining` : ' · No total ceiling'}</p>
+      {!!team.differences.length && <div><strong>Material differences</strong><ul className="criteria-list">
+        {team.differences.map(issue => <li key={issue}>{issue}</li>)}</ul></div>}
+      {!!team.open_questions.length && <div><strong>Open questions</strong><ul className="criteria-list">
+        {team.open_questions.map(issue => <li key={issue}>{issue}</li>)}</ul></div>}
+      {!team.conclusion && team.proposal && <details><summary>{team.proposal.superseded ? 'Previous proposal' : 'Current proposal'}
+        {team.agreements.length ? ' · ' + team.agreements.map(agent => agents[agent]).join(' and ') + ' support' : ''}</summary>
+        <SafeMessage text={team.proposal.summary} /></details>}
+      {detail.can_team_step && <>
+        <p><strong>Next partner · {agents[team.next_speaker]}</strong> · One discussion call</p>
+        <Field label={team.needs_input ? 'Owner direction required' : 'Clarify or resolve a design choice'}>
+          <textarea value={ownerInstruction} onChange={e => setOwnerInstruction(e.target.value)} maxLength={2000} rows={2} />
+        </Field>
+        <details><summary>Adjust goal or allowance</summary><div className="form-grid">
+          <Field label="Discussion goal" hint="Add an owner direction to change the goal.">
+            <select value={teamGoal} onChange={e => setTeamGoal(e.target.value as TeamGoal | '')}>
+              <option value="">Keep current goal</option><option value="consensus">Reach a shared conclusion</option>
+              <option value="deliverable">Provide the requested deliverable</option>
+            </select>
+          </Field>
+          <Field label="New total allowance"><input type="number" min={team.invocations + 1} max={1000000}
+            placeholder={String(team.invocation_ceiling ?? 'No ceiling')} value={newCeiling} onChange={e => setNewCeiling(e.target.value)} /></Field>
+        </div></details>
+        <div className="run-actions">
+          <Button tone="primary" disabled={authorizing || ((team.needs_input || teamGoal) && !ownerInstruction.trim()) ||
+            (newCeiling ? !Number.isInteger(Number(newCeiling)) || Number(newCeiling) <= team.invocations || Number(newCeiling) > 1000000
+              : teamRemaining === 0)}
+            onClick={() => void authorizeTeam('continue')}>Authorize {agents[team.next_speaker]}</Button>
+          {team.outcome !== 'discussion_paused' && <Button disabled={authorizing} onClick={() => void authorizeTeam('pause')}>Pause discussion</Button>}
+          <Button disabled={authorizing} onClick={() => void authorizeTeam('stop')}>Stop discussion</Button>
+        </div>
+      </>}
+    </div>
+  </Panel>
   const remaining = collaboration?.invocation_ceiling === null ? 'No ceiling' : detail.session?.remaining_invocations
     ?? detail.result.remaining_invocations ?? [...detail.events].reverse().find(event => event.remaining_invocations !== undefined)?.remaining_invocations
   const cancelButton = <Button tone="danger" disabled={cancelling || detail.state?.status === 'cancelling'} onClick={() => void cancel()}>
-    <CircleStop size={16} /> {detail.state?.status === 'cancelling' ? 'Cancelling' : 'Cancel execution'}</Button>
+    <CircleStop size={16} /> {detail.state?.status === 'cancelling' ? 'Cancelling' : team ? 'Cancel discussion' : 'Cancel execution'}</Button>
   const actions = <div className="run-actions">
     {!embedded && detail.assignment && <Button onClick={() => reuse(detail)}>Reuse assignment</Button>}
     {detail.can_repair_plan && <Button disabled={authorizing} onClick={() => {
@@ -525,7 +586,8 @@ export function RunPage({ id, live, back, reuse, embedded }: {
     const reviewing = running?.role === 'reviewer' || running?.agent === 'codex' && ['develop', 'audit'].includes(detail.mode)
     const implementing = ['implement', 'engineer'].includes(running?.role || '') ||
       (running?.agent === 'antigravity' && detail.mode === 'develop')
-    const phase = detail.state?.status === 'running'
+    const phase = active && team && detail.state?.status === 'running' ? (running ? 'Discussing' : 'Awaiting partner')
+      : detail.state?.status === 'running'
       ? lastEvent?.event === 'verification_started' ? 'Verifying'
         : reviewing ? 'Reviewing' : implementing ? 'Implementing'
           : running?.role === 'manager' ? 'Planning' : running ? 'Discussing' : 'Running'
@@ -539,6 +601,7 @@ export function RunPage({ id, live, back, reuse, embedded }: {
         running={running} />
       {actions}
       {collaborationEvidence}
+      {teamPanel}
       {detail.mode === 'assisted' && detail.session && <details open={!active}><summary>Manager plan and task authorization</summary>
         <p className="muted">{embedded.project} · {remaining ?? 'Unknown'} calls remaining. The registered worktree scope applies.
           Desktop-account tools can access files outside that scope.</p>
@@ -576,6 +639,7 @@ export function RunPage({ id, live, back, reuse, embedded }: {
     {tab === 'conversation' && <>
       <Conversation messages={detail.conversation || []} running={running} />
       {collaborationEvidence}
+      {teamPanel}
     </>}
     {tab === 'plan' && <SessionPlan detail={detail} authorize={task => void authorize(task)} submitting={authorizing} />}
     {tab === 'summary' && <div className="stack">

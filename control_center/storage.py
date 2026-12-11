@@ -20,7 +20,7 @@ from bridge_projects import Git, Project, find_git, relative_path, safe_path, va
 RUN_ID = re.compile(r"\d{8}T\d{6}Z-[a-f0-9]{32}")
 LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 ARTIFACT = re.compile(
-    r"(?:assignment|config|result|project|acceptance|session|"
+    r"(?:assignment|config|result|project|acceptance|session|team|"
     r"(?:review|verification)-(?:turn-[1-9][0-9]*(?:-edits)?|[a-z][a-z0-9-]{0,23}-[1-9][0-9]?|[1-9][0-9]?|objective)|"
     r"(?:0[1-9]|[1-9][0-9]+)-(?:antigravity|codex)|changes-[a-z0-9-]{1,70})\.json|"
     r"(?:staged-)?diff-[a-z0-9-]{1,70}\.patch|snapshot-[a-f0-9]{32}\.(?:json|patch)|events\.jsonl"
@@ -252,8 +252,14 @@ class RunHistory:
         artifacts = sorted(path.name for path in folder.iterdir() if ARTIFACT.fullmatch(path.name))
         summary = self.summary(folder)
         events = self.optional(folder, "events.jsonl", [])
+        team = self.optional(folder, "team.json", None)
+        if team:
+            team = {key: team[key] for key in ("goal", "invocation_ceiling", "revision", "next_speaker",
+                    "proposal", "agreements", "open_questions", "differences", "needs_input", "in_flight",
+                    "outcome", "reason", "conclusion")} | {"invocations": len(team["calls"])}
         return summary | {
             "artifacts": artifacts, "events": events, "conversation": self.conversation(folder, summary, events),
+            "team": team,
             "session": self.optional(folder, "session.json", None),
             "project_details": self.optional(folder, "project.json", {}),
             "acceptance": self.optional(folder, "acceptance.json", {}),
@@ -279,12 +285,13 @@ class RunHistory:
                     "id": f"agent-{number}", "participant": "manager" if event.get("role") == "manager" else provider,
                     "time": event.get("time"), "role": event.get("role"), "task": event.get("task"),
                     "cycle": event.get("cycle"), "model": event.get("model") or summary["config"].get(f"{provider}_model"),
-                    "text": None if error else artifact.get("text"), "error": error, "duration_seconds": event.get("duration_seconds"),
+                    "text": None if error else event.get("summary", artifact.get("text")),
+                    "error": error, "duration_seconds": event.get("duration_seconds"),
                     "exit_code": artifact.get("exit_code", event.get("exit_code")),
                     "usage": artifact.get("usage", event.get("usage")), "prompt_bytes": event.get("prompt_bytes"),
                     "reported_session_usage": artifact.get("reported_session_usage"),
                 })
-            elif kind == "collaboration_turn_authorized" and event.get("instruction"):
+            elif kind in ("collaboration_turn_authorized", "team_owner_instruction") and event.get("instruction"):
                 records.append({"id": f"event-{index}", "participant": "owner", "text": event["instruction"], **event})
             elif kind not in ("agent_started", "agent_finished"):
                 records.append({"id": f"event-{index}", "participant": "controller", **event})
