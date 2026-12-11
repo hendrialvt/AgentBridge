@@ -14,7 +14,6 @@ from bridge_adapters import Response, run_process
 from bridge_autonomous import AutonomousSession, Policy, ProjectMemory, next_task, prepare_autonomous, validate_plan
 from bridge_models import discover_models
 from bridge_projects import EngineeringRun, Git, Project, ProjectError, find_git
-from bridge_runtime import AutonomousRuntime
 from control_center.storage import RunHistory
 
 
@@ -41,7 +40,13 @@ def plan(*tasks):
     return {"disposition": "READY", "summary": "Implement each criterion.", "tasks": list(tasks)}
 
 
-class StubRuntime(AutonomousRuntime):
+class StubRuntime:
+    def require_ready(self):
+        pass
+
+    def discover_models(self, config, root):
+        return CATALOG
+
     def call(self, provider, adapter, prompt, engineering):
         return adapter.run(prompt)
 
@@ -74,17 +79,18 @@ class AutonomousTests(unittest.TestCase):
         }, "autonomous")
         self.history = History(self.root / "runs")
         self.config = resolve_config(json.loads((ROOT / "config.json").read_text()), argparse.Namespace())
-        self.isolation = self.enterContext(patch("bridge_runtime.isolation_readiness", return_value={"available": True, "message": ""}))
-        self.models = self.enterContext(patch("bridge_autonomous.discover_models", return_value=CATALOG))
+        self.runtime = StubRuntime()
+        self.models = self.enterContext(patch.object(self.runtime, "discover_models", wraps=self.runtime.discover_models))
         self.implement = self.enterContext(patch("bridge_adapters.AntigravityAdapter.run", autospec=True))
         self.review = self.enterContext(patch("bridge_adapters.CodexAdapter.run", autospec=True))
         self.enterContext(redirect_stdout(io.StringIO()))
 
-    def session(self, criteria, **policy):
+    def session(self, criteria, *, use_default=False, **policy):
         objective = "Improve the sample feature toggles."
         approved = prepare_autonomous(self.root, self.project, objective, criteria, AUTHORITY | policy)
         run = EngineeringRun(self.project, "autonomous", self.git, self.history, self.root / "worktrees")
-        return AutonomousSession(self.root, run, self.config, objective, criteria, approved, runtime=StubRuntime())
+        return AutonomousSession(self.root, run, self.config, objective, criteria, approved,
+                                 runtime=None if use_default else self.runtime)
 
     def stub_codex(self, candidate, verdicts=()):
         queue = iter(verdicts)
@@ -216,12 +222,14 @@ class AutonomousTests(unittest.TestCase):
         result = self.session(["First"]).run(dry_run=True)
         self.assertEqual(result["outcome"], "dry_run")
         self.assertIsNone(self.journal()["plan"])
-        self.isolation.return_value = {"available": False, "message": "Isolated runtime unavailable."}
-        self.history = History(self.root / "runs")
-        result = self.session(["First"]).run()
-        self.assertEqual(result["error"]["kind"], "isolation_unavailable")
-        self.assertIsNone(result["worktree"])
         self.models.assert_not_called()
+        self.history = History(self.root / "runs")
+        with patch("bridge_runtime.discover_models") as default_models:
+            result = self.session(["First"], use_default=True).run()
+        default_models.assert_not_called()
+        self.assertEqual(result["error"]["kind"], "isolation_unavailable")
+        self.assertEqual(result["invocations"], 0)
+        self.assertIsNone(result["worktree"])
         self.implement.assert_not_called()
         self.review.assert_not_called()
 

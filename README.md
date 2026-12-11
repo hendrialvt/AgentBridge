@@ -38,6 +38,8 @@ Conversation is the default run view. The Plan tab shows Manager recommendations
 
 Start the dashboard with `.\start-web.ps1`. In **Workspace**, select **AUTONOMOUS** and check readiness under **Execution**. The trusted snapshot and Python verification paths passed offline tests. Live execution and resume stay blocked while access to provider credentials from agent-launched subprocesses remains unresolved. The dashboard supports dry runs and provider sign-in checks. See the [Windows isolation report](ISOLATION.md).
 
+The [autonomous execution architecture](ARCHITECTURE.md) compares the existing restricted backend with disposable execution environments and records the approval required before any alternative is enabled.
+
 Run the offline boundary probe from the checkout using the Python installed by setup. It creates a temporary per-user AppContainer and disposable fixtures, runs local tests, and prints the effective worker and child tokens. Keep test repositories under `disposable-projects\` or at `demo-project\` and use fixtures without sensitive data.
 
 ```powershell

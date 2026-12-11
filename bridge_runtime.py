@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from bridge_adapters import CANCEL_REQUESTED, Response
 from bridge_isolation import isolation_readiness
+from bridge_models import discover_models
 from bridge_projects import ProjectError, require, safe_path
 from bridge_snapshots import apply_changes, collect, directory_set, export_worktree, manifest, materialize
 from isolation_auth import auth_profile
@@ -157,10 +158,15 @@ def isolated_checkout(files, working_directories, *, writable=False):
             windows.DeleteAppContainerProfile(name)
 
 
-class AutonomousRuntime:
+class AppContainerBackend:
+    """Restricted Windows execution with the existing fail-closed readiness gate."""
+
     def require_ready(self):
         status = isolation_readiness()
         require(status["available"], "isolation_unavailable", status["message"])
+
+    def discover_models(self, config, root):
+        return discover_models(config, root)
 
     def call(self, provider, adapter, prompt, engineering):
         # Provider credentials and executable tools must be separated before binding a live transport.

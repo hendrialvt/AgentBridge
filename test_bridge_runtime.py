@@ -16,7 +16,7 @@ from agentbridge import ROOT, History, resolve_config
 from bridge_adapters import CANCEL_REQUESTED
 from bridge_autonomous import AutonomousSession, prepare_autonomous
 from bridge_projects import EngineeringRun, Git, Project, ProjectError, find_git
-from bridge_runtime import AutonomousRuntime, execute_isolated, isolated_checkout
+from bridge_runtime import AppContainerBackend, execute_isolated, isolated_checkout
 from bridge_snapshots import collect, manifest, snapshot_path, unique_names
 from isolation_auth import auth_profile, provider_home
 from isolation_probe import Windows, icacls, isolated_environment, stage_runtime
@@ -42,13 +42,16 @@ class SnapshotTests(unittest.TestCase):
                 collect(root)
 
 
-class FixtureRuntime(AutonomousRuntime):
+class FixtureRuntime(AppContainerBackend):
     def __init__(self, test, plan_data):
         self.test = test
         self.plan = plan_data
 
     def require_ready(self):
         pass  # Offline fixture transport has no provider access or credentials.
+
+    def discover_models(self, config, root):
+        return CATALOG
 
     def call(self, provider, adapter, prompt, engineering):
         journal = json.loads((engineering.history.path / "session.json").read_text(encoding="utf-8"))
@@ -132,7 +135,7 @@ class WindowsRuntimeTests(unittest.TestCase):
                                     AUTHORITY | {"max_invocations": 6})
         config = resolve_config(json.loads((ROOT / "config.json").read_text()), argparse.Namespace())
         pinned = git.text(target, "rev-parse", "HEAD")
-        with patch("bridge_autonomous.discover_models", return_value=CATALOG), redirect_stdout(io.StringIO()):
+        with redirect_stdout(io.StringIO()):
             result = AutonomousSession(root, engineering, config, "Update the fixture", criteria, policy,
                                        runtime=FixtureRuntime(self, plan(second, first))).run()
         self.assertEqual(result["outcome"], "objective_completed", result)
@@ -149,7 +152,7 @@ class WindowsRuntimeTests(unittest.TestCase):
 
     def test_unauthorized_snapshot_changes_do_not_reach_host(self):
         _, _, _, _, engineering = self.fixture()
-        runtime = AutonomousRuntime()
+        runtime = AppContainerBackend()
         with engineering.session():
             engineering.task_paths = {"nested/change.txt"}
             source = ("from pathlib import Path; Path('nested/change.txt').write_text('edited'); "

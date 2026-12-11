@@ -10,9 +10,9 @@ from agentbridge import (
     AGENTS, ROOT, REVIEW_PROFILES, History, record_structured_review, review_guidance_for, unique_object, utc_now,
 )
 from bridge_adapters import CodexAdapter, TOKEN_FIELDS
-from bridge_runtime import AutonomousRuntime
+from bridge_backend import ExecutionBackend, default_backend
 from bridge_lock import replace_local_file
-from bridge_models import EFFORTS, MODEL_ID, discover_models
+from bridge_models import EFFORTS, MODEL_ID
 from bridge_projects import ProjectError, relative_path, require, safe_path, validate_verifiers
 from bridge_tasks import engineering_task
 
@@ -198,15 +198,16 @@ class ProjectMemory:
 
 
 class AutonomousSession:
-    def __init__(self, root, engineering, config, objective, criteria, policy, *, runtime=None):
+    def __init__(self, root, engineering, config, objective, criteria, policy, *,
+                 runtime: ExecutionBackend | None = None):
         self.root = root
         self.engineering = engineering
         self.config = config
         self.objective = objective
         self.criteria = {f"A{i}": item for i, item in enumerate(criteria, 1)}
         self.policy = policy
-        self.runtime = AutonomousRuntime() if runtime is None else runtime
-        self.engineering.verification_runner = self.runtime.verify
+        self.backend = default_backend() if runtime is None else runtime
+        self.engineering.verification_runner = self.backend.verify
         self.history = engineering.history
         self.memory = ProjectMemory(root, engineering.project)
         self.state = {
@@ -238,7 +239,7 @@ class AutonomousSession:
         self.history.event("agent_started", **fields, remaining_invocations=self.remaining)
         self.history.show(f"[{role}] {provider} · {self.active_task or purpose} · {self.remaining} calls remain")
         try:
-            response = self.runtime.call(provider, adapter, prompt, self.engineering)
+            response = self.backend.call(provider, adapter, prompt, self.engineering)
         except ProjectError as error:
             call.update(status="uncertain", error=error.details)
             self.persist()
@@ -438,7 +439,7 @@ class AutonomousSession:
     def run(self, *, dry_run=False, resume=False):
         self.config.validate()
         if resume:
-            self.runtime.require_ready()
+            self.backend.require_ready()
             self.restore()
         else:
             self.history.write("assignment.json", {"assignment": self.objective})
@@ -456,9 +457,8 @@ class AutonomousSession:
                 self.history.show("Dry run: policy and baseline validated. No Manager plan or AI invocation.")
                 return self.finish("dry_run", remember=False)
             if not resume:
-                self.runtime.require_ready()
-            if not resume:
-                self.policy.validate_catalog(discover_models(self.config, ROOT), self.config.codex_model)
+                self.backend.require_ready()
+                self.policy.validate_catalog(self.backend.discover_models(self.config, ROOT), self.config.codex_model)
             with self.engineering.session(before_checkout=None if resume else self.plan,
                                           resume=self.state if resume else None):
                 outcome = self.run_tasks()
