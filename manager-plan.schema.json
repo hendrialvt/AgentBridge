@@ -11,8 +11,9 @@
         "type": "object", "additionalProperties": false,
         "required": ["id", "title", "description", "dependencies", "criteria", "paths", "verification", "model", "effort", "profile", "status", "security_critical"],
         "properties": {
-          "id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"},
-          "dependencies": {"type": "array", "items": {"type": "string"}},
+          "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,23}$", "description": "Unique lowercase task ID, for example t1 or add-tests."},
+          "title": {"type": "string"}, "description": {"type": "string"},
+          "dependencies": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,23}$"}, "description": "Exact IDs of other tasks in this plan. No duplicates, self-references, or cycles."},
           "criteria": {"type": "array", "items": {"type": "string"}},
           "paths": {"type": "array", "items": {"type": "string"}},
           "verification": {"type": "array", "items": {"type": "integer"}},

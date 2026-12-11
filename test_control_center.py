@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from agentbridge import History, ROOT
 from bridge_adapters import CANCEL_REQUESTED, Response, run_process
+from bridge_assisted import can_repair_plan
 from bridge_lock import Lease
 from bridge_projects import Git, find_git
 from control_center.execution import ExecutionManager, job_path, run_worker
@@ -222,6 +223,57 @@ class ControlCenterTests(unittest.TestCase):
         self.assertEqual(self.client.post(path + "/tasks/authorize", headers=MUTATION, json=authorization).status_code, 400)
         self.agy.assert_not_called()
         self.assertEqual(self.codex.call_count, 1)
+
+    def test_assisted_repairs_saved_uppercase_manager_plan_with_one_authorized_call(self):
+        self.sign_in()
+        _, _, data = self.create_project()
+        self.assertEqual(self.client.put("/api/projects/fixture", headers=MUTATION, json=data).status_code, 200)
+        rejected = plan(item("T1", "queue_demo.py", "A1"))
+        rejected["summary"] = "Fixture password=synthetic-private-marker"
+        first = response(rejected)
+        first.usage.update(input_tokens=12883, output_tokens=350)
+        corrected = response(plan(item("t1", "queue_demo.py", "A1")))
+        self.codex.side_effect = [first, corrected]
+        accepted = self.submit(mode="assisted", project="fixture", authorized=True, dry_run=False,
+                               criteria=["Set the default"], policy=AUTHORITY | {"max_invocations": 12})
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        run_id = accepted.json()["id"]
+        path = "/api/runs/" + run_id
+        repair = path + "/plan/repair"
+        run_worker(self.root, run_id)
+        failed = self.client.get(path).json()
+        self.assertIn("Invalid task ID 'T1'", failed["result"]["error"]["message"])
+        self.assertTrue(failed["can_repair_plan"])
+        self.assertEqual(failed["result"]["remaining_invocations"], 11)
+        self.assertEqual(failed["result"]["usage"]["codex"]["input_tokens"], 12883)
+        manager_reply = next(row for row in failed["conversation"] if row["participant"] == "manager")
+        self.assertIn('"T1"', manager_reply["text"])
+        self.assertNotIn("synthetic-private-marker", manager_reply["text"])
+        journal_path = self.root / "runs" / run_id / "session.json"
+        journal = read_json(journal_path)
+        uncertain = journal["calls"][0] | {"ordinal": 2, "purpose": "plan_repair", "status": "uncertain"}
+        self.assertFalse(can_repair_plan(journal | {"calls": [*journal["calls"], uncertain]}))
+        # Exercise repair against the diagnostic stored by the original release.
+        journal["error"]["message"] = "Task IDs must be unique lowercase identifiers."
+        write_json(journal_path, journal)
+        self.assertEqual(self.client.post(repair, headers=MUTATION, json={"authorized": False}).status_code, 403)
+        authorized = self.client.post(repair, headers=MUTATION, json={"authorized": True})
+        self.assertEqual(authorized.status_code, 202, authorized.text)
+        self.assertEqual(self.client.post(repair, headers=MUTATION, json={"authorized": True}).status_code, 409)
+        run_worker(self.root, run_id)
+        after = self.client.get(path).json()
+        self.assertEqual(after["result"]["outcome"], "awaiting_task", after["result"])
+        self.assertFalse(after["can_repair_plan"])
+        self.assertEqual(after["session"]["plan"]["tasks"][0]["id"], "t1")
+        self.assertEqual(after["session"]["tasks"]["t1"]["status"], "pending")
+        self.assertEqual(after["result"]["remaining_invocations"], 10)
+        self.assertEqual(after["result"]["usage"]["codex"]["input_tokens"], 12893)
+        self.assertEqual(after["result"]["usage"]["codex"]["output_tokens"], 353)
+        prompt = self.codex.call_args.args[1]
+        self.assertIn("Invalid task ID 'T1'", prompt)
+        self.assertNotIn("synthetic-private-marker", prompt)
+        self.assertEqual(self.client.post(repair, headers=MUTATION, json={"authorized": True}).status_code, 409)
+        self.agy.assert_not_called()
 
     def test_cancel_queued_run_without_any_model_call(self):
         self.sign_in()

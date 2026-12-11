@@ -85,6 +85,7 @@ export type Detail = Run & {
   events: RecordedEvent[]; artifacts: string[]; conversation?: Message[]; session?: Session | null
   project_details?: { starting_commit?: string; worktree?: string; branch?: string }
   acceptance?: Acceptance
+  can_repair_plan?: boolean
 }
 export type UsageRow = { label: string; provider: Agent; invocations: number; usage: Counts }
 export type Usage = Record<'provider' | 'role' | 'model' | 'project' | 'day', UsageRow[]>

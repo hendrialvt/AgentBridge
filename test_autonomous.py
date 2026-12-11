@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 from agentbridge import ROOT, History, resolve_config
 from bridge_adapters import Response, run_process
-from bridge_autonomous import AutonomousSession, Policy, ProjectMemory, next_task, prepare_autonomous, validate_plan
+from bridge_autonomous import (AutonomousSession, Policy, ProjectMemory, TASK_ID_PATTERN, next_task,
+                               prepare_autonomous, validate_plan)
 from bridge_models import discover_models
 from bridge_projects import EngineeringRun, Git, Project, ProjectError, find_git
 from control_center.storage import RunHistory
@@ -121,6 +122,30 @@ class AutonomousTests(unittest.TestCase):
         for path in config["allowed_source_paths"]:
             (adapter.root / path).write_bytes(b"enabled = True\n")
         return Response(exit_code=0, text="Updated the assigned files.")
+
+    def test_task_id_schema_and_reference_diagnostics(self):
+        schema = json.loads((ROOT / "manager-plan.schema.json").read_text(encoding="utf-8"))
+        fields = schema["properties"]["tasks"]["items"]["properties"]
+        pattern = "^" + TASK_ID_PATTERN + "$"
+        self.assertEqual(fields["id"]["pattern"], pattern)
+        self.assertEqual(fields["dependencies"]["items"]["pattern"], pattern)
+        first = item("t1", "feature1.py", "A1")
+        second = item("add-tests", "feature2.py", "A2", ["t1"])
+        policy = Policy.load(AUTHORITY)
+        criteria = {"A1": "First feature", "A2": "Second feature"}
+        validated = validate_plan(plan(first, second), policy, self.project, criteria, "Improve toggles")
+        self.assertEqual(validated["tasks"][1]["dependencies"], ["t1"])
+        for value, expected in (
+            (plan(first | {"id": "T1"}, second), "Invalid task ID 'T1'"),
+            (plan(first | {"id": "a_b"}, second), "Invalid task ID 'a_b'"),
+            (plan(first, second | {"id": "t1"}), "Duplicate task ID 't1'"),
+            (plan(first, second | {"dependencies": ["T1"]}), "Invalid dependency 'T1' for task 'add-tests'"),
+            (plan(first, second | {"dependencies": ["missing"]}), "Unknown dependency 'missing' for task 'add-tests'"),
+            (plan(first, second | {"dependencies": ["add-tests"]}), "Task 'add-tests' cannot depend on itself"),
+            (plan(first | {"dependencies": ["add-tests"]}, second), "dependency cycle"),
+        ):
+            with self.subTest(message=expected), self.assertRaisesRegex(ProjectError, expected):
+                validate_plan(value, policy, self.project, criteria, "Improve toggles")
 
     def test_plan_validation_and_dependency_scheduling(self):
         criteria = {"A1": "First feature", "A2": "Second feature"}

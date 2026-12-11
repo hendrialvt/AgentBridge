@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from agentbridge import History, REVIEW_PROFILES, ROOT, resolve_config
+from bridge_assisted import can_repair_plan
 from bridge_backend import DEFAULT_BACKEND
 from bridge_lock import Lease
 from bridge_models import discover_models
@@ -286,7 +287,9 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
                 raise
             details = {"id": run_id, "mode": state["mode"], "project": state["project"],
                        "artifacts": [], "events": [], "conversation": [], "result": {}, "config": {}}
-        return details | {"state": state}
+        repairable = bool(state and state["mode"] == "assisted" and not state["dry_run"]
+                          and state["status"] not in ACTIVE and can_repair_plan(details.get("session") or {}))
+        return details | {"state": state, "can_repair_plan": repairable}
 
     @app.get("/api/runs/{run_id}/artifacts/{name}")
     def run_artifact(run_id: str, name: str):
@@ -307,6 +310,12 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
         if not body.authorized:
             raise HTTPException(403, "Explicit owner authorization is required for this task.")
         return manager.authorize_task(run_id, body.task)
+
+    @app.post("/api/runs/{run_id}/plan/repair", status_code=202)
+    def authorize_plan_repair(run_id: str, body: Authorization):
+        if not body.authorized:
+            raise HTTPException(403, "Explicit owner authorization is required for one Manager repair call.")
+        return manager.authorize_plan_repair(run_id)
 
     @app.get("/api/runs/{run_id}/events")
     async def stream_events(run_id: str, request: Request):

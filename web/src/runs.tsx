@@ -92,6 +92,7 @@ const labels: Record<string, string> = {
   verification_finished: 'Verification finished', review_validated: 'Review schema validated',
   review_rejected: 'Review rejected', run_finished: 'Run finished',
   plan_validated: 'Plan validated', task_state: 'Task state updated', assessment_validated: 'Assessment schema validated',
+  plan_rejected: 'Manager plan rejected', plan_repair_authorized: 'Manager plan repair authorized',
   session_resumed: 'Session resumed by owner',
   worker_interrupted: 'Worker interrupted',
 }
@@ -240,6 +241,8 @@ function SessionPlan({ detail, authorize, submitting }: { detail: Detail; author
   const session = detail.session
   if (!session) return <Panel title="Session plan"><Blank>Waiting for the session to initialize.</Blank></Panel>
   const pending = Object.values(session.tasks).filter(task => task.status === 'pending').length
+  const rejected = detail.mode === 'assisted' && !session.plan && detail.result.error
+    ? detail.conversation?.filter(message => message.participant === 'manager' && message.text).at(-1) : undefined
   const next = session.plan?.tasks.find(task => session.tasks[task.id]?.status === 'pending' &&
     task.dependencies.every(id => session.tasks[id]?.status === 'completed'))
   const canAuthorize = detail.mode === 'assisted' && Boolean(session.checkpoint) && !isActive(detail.state) &&
@@ -259,6 +262,10 @@ function SessionPlan({ detail, authorize, submitting }: { detail: Detail; author
         </p>}
       </div>
     </Panel>
+    {rejected && <Panel title="Rejected Manager response"><div className="panel-body stack">
+      <ErrorText>{detail.result.error?.message}</ErrorText>
+      <pre className="diff-view">{rejected.text}</pre>
+    </div></Panel>}
     <div className="overview-grid">{(['antigravity', 'codex'] as const).map(provider => {
       const calls = session.calls.filter(call => call.provider === provider)
       const usage = Object.fromEntries(Object.keys(counters).map(key => {
@@ -358,10 +365,10 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
     } catch (reason) { setError((reason as Error).message) }
     finally { setCancelling(false) }
   }
-  const authorize = async (task: string) => {
+  const authorize = async (task?: string) => {
     setAuthorizing(true); setError('')
     try {
-      await api('/runs/' + id + '/tasks/authorize', 'POST', { task, authorized: true })
+      await api('/runs/' + id + (task ? '/tasks/authorize' : '/plan/repair'), 'POST', { task, authorized: true })
       window.location.hash = 'live/' + id
       window.location.reload()
     } catch (reason) { setError((reason as Error).message) }
@@ -375,6 +382,9 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
     <ErrorText>{error || detail.result.error?.message || detail.state?.message}</ErrorText>
     <div className="run-actions">
       {detail.assignment && <Button onClick={() => reuse(detail)}>Reuse assignment</Button>}
+      {detail.can_repair_plan && <Button disabled={authorizing} onClick={() => {
+        if (window.confirm('Authorize one additional Codex Manager call to repair this plan?')) void authorize()
+      }}>Repair Manager plan</Button>}
       {detail.mode === 'autonomous' && detail.session?.checkpoint && ['cancelled', 'interrupted'].includes(detail.state?.status || '') &&
         <Button onClick={() => {
           if (window.confirm('Authorize remaining work under the original policy? Prior invocations still count.'))
