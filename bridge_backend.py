@@ -11,8 +11,30 @@ if TYPE_CHECKING:
     from bridge_projects import EngineeringRun, Verification
 
 
+DEFAULT_BACKEND = "appcontainer"
+NATIVE_BACKEND = "native-cli"
+POLICY_VERSIONS = {DEFAULT_BACKEND: "appcontainer-v1", NATIVE_BACKEND: "native-cli-v1"}
+
+
+def execution_binding(name=DEFAULT_BACKEND):
+    if not isinstance(name, str) or name not in POLICY_VERSIONS:
+        raise ValueError("Unknown autonomous execution backend.")
+    return {"backend": name, "policy": POLICY_VERSIONS[name]}
+
+
+def validate_execution(binding):
+    name = binding.get("backend") if isinstance(binding, dict) else None
+    if not isinstance(name, str) or name not in POLICY_VERSIONS:
+        raise ValueError("The original autonomous execution policy is missing or invalid.")
+    if binding != execution_binding(name):
+        raise ValueError("The original autonomous execution policy is no longer available.")
+    return name
+
+
 class ExecutionBackend(Protocol):
     """Supply execution and model metadata to the controller."""
+
+    name: str
 
     def require_ready(self) -> None: ...
 
@@ -24,8 +46,16 @@ class ExecutionBackend(Protocol):
     def verify(self, engineering: EngineeringRun, command: Verification) -> tuple[Response, bytes, bytes]: ...
 
 
-def default_backend() -> ExecutionBackend:
-    """Keep the restricted backend as the default for CLI and web sessions."""
+def select_backend(name=DEFAULT_BACKEND) -> ExecutionBackend:
+    execution_binding(name)
+    if name == NATIVE_BACKEND:
+        from bridge_native import NativeCLIBackend
+
+        return NativeCLIBackend()
     from bridge_runtime import AppContainerBackend
 
     return AppContainerBackend()
+
+
+def default_backend() -> ExecutionBackend:
+    return select_backend()

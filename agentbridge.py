@@ -376,6 +376,8 @@ def workflow(task, config, history, dry_run=False, engineering=None, review_prof
 
 
 def main(argv=None):
+    from bridge_backend import POLICY_VERSIONS, select_backend
+
     parser = argparse.ArgumentParser(description="Run a bounded Antigravity and Codex engineering review.")
     parser.add_argument("task", help="Owner assignment")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
@@ -386,6 +388,7 @@ def main(argv=None):
     parser.add_argument("--mode", type=str.lower, choices=("discuss", "develop", "audit", "autonomous"), default="discuss")
     parser.add_argument("--criteria", action="append", help="AUTONOMOUS acceptance criterion. Repeat for each criterion.")
     parser.add_argument("--policy", type=Path, help="AUTONOMOUS owner policy JSON")
+    parser.add_argument("--execution-backend", choices=POLICY_VERSIONS, help="AUTONOMOUS execution backend")
     parser.add_argument("--project", help="Named project for DEVELOP or AUDIT")
     parser.add_argument("--projects", type=Path, default=ROOT / "projects.local.json")
     parser.add_argument("--git-executable", help="Absolute Git executable path")
@@ -407,8 +410,8 @@ def main(argv=None):
             raise ValueError("DISCUSS does not use a project.")
         if args.base is not None and (args.mode != "audit" or not args.base.strip()):
             raise ValueError("--base requires a non-empty commit or ref in AUDIT.")
-        if args.mode != "autonomous" and (args.policy or args.criteria):
-            raise ValueError("--policy and --criteria apply to AUTONOMOUS.")
+        if args.mode != "autonomous" and (args.policy or args.criteria or args.execution_backend):
+            raise ValueError("--policy, --criteria and --execution-backend apply to AUTONOMOUS.")
         policy = None
         if args.mode == "autonomous":
             from bridge_autonomous import AutonomousSession, prepare_autonomous
@@ -429,7 +432,9 @@ def main(argv=None):
             if not acquired:
                 raise ValueError("Another AgentBridge run is active.")
             if policy:
-                result = AutonomousSession(ROOT, engineering, config, args.task, args.criteria, policy).run(dry_run=args.dry_run)
+                runtime = select_backend(args.execution_backend) if args.execution_backend else None
+                result = AutonomousSession(ROOT, engineering, config, args.task, args.criteria, policy,
+                                           runtime=runtime).run(dry_run=args.dry_run)
             else:
                 result = workflow(args.task, config, history, dry_run=args.dry_run, engineering=engineering,
                                   review_profile=args.review_profile)

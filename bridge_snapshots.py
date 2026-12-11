@@ -5,6 +5,7 @@ import re
 import stat
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 from unicodedata import normalize
 
 from bridge_projects import is_private, relative_path, require, safe_path
@@ -124,6 +125,27 @@ def collect(root, working_directories=()):
 def manifest(files):
     return [{"path": name, "size": len(content), "sha256": sha256(content).hexdigest()}
             for name, content in sorted(files.items())]
+
+
+class ProjectSnapshot:
+    """Capture the authorized host files and record the resulting manifest."""
+
+    def __init__(self, engineering):
+        self.engineering = engineering
+        self.files = export_worktree(engineering)
+        self.directories = tuple(sorted(directory_set(self.files, engineering.project.working_directories)))
+        self.identifier = uuid4().hex
+
+    def record(self, source, *, writable):
+        after = collect(source, self.directories)
+        self.engineering.history.write(f"snapshot-{self.identifier}.json", {
+            "commit": self.engineering.worktree_head or self.engineering.head,
+            "input": manifest(self.files), "output": manifest(after), "writable": writable,
+        })
+        return after
+
+    def accept(self, after):
+        apply_changes(self.engineering, self.files, after, self.identifier)
 
 
 def apply_changes(engineering, before, after, snapshot_id):

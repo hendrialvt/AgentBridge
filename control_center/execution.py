@@ -11,6 +11,7 @@ from uuid import uuid4
 from agentbridge import Config, History, ROOT, utc_now, workflow
 from bridge_adapters import CANCEL_REQUESTED, child_env
 from bridge_autonomous import AutonomousSession, prepare_autonomous
+from bridge_backend import DEFAULT_BACKEND, execution_binding, select_backend, validate_execution
 from bridge_isolation import isolation_readiness
 from bridge_lock import Lease
 from bridge_projects import EngineeringRun, Git, Project, ProjectError, find_git, safe_path
@@ -24,8 +25,19 @@ class BusyError(ValueError):
     pass
 
 
-def require_autonomous_isolation():
-    status = isolation_readiness()
+def execution_readiness(name=DEFAULT_BACKEND, authentication=None):
+    binding = execution_binding(name)
+    if name == DEFAULT_BACKEND:
+        status = isolation_readiness(authentication) if authentication is not None else isolation_readiness()
+    else:
+        from bridge_native import native_readiness
+
+        status = native_readiness()
+    return status | {"execution": binding}
+
+
+def require_autonomous_isolation(name=DEFAULT_BACKEND):
+    status = execution_readiness(name)
     if not status["available"]:
         raise ProjectError("isolation_unavailable", status["message"])
 
@@ -126,8 +138,12 @@ class ExecutionManager:
     def start(self, payload):
         if not payload["dry_run"] and payload.get("authorized") is not True:
             raise ValueError("Explicit owner authorization is required.")
-        if payload["mode"] == "autonomous" and not payload["dry_run"]:
-            require_autonomous_isolation()
+        if payload["mode"] == "autonomous":
+            backend = payload.get("execution_backend")
+            backend = DEFAULT_BACKEND if backend is None else backend
+            payload = payload | {"execution": execution_binding(backend)}
+            if not payload["dry_run"]:
+                require_autonomous_isolation(backend)
         with self.lock:
             if self.active():
                 raise BusyError("An AgentBridge run is already active.")
@@ -140,6 +156,8 @@ class ExecutionManager:
                 "id": run_id, "status": "queued", "submitted": utc_now(), "mode": payload["mode"],
                 "project": payload.get("project"), "dry_run": payload["dry_run"],
             }
+            if "execution" in payload:
+                state["execution"] = payload["execution"]
             write_json(folder / "request.json", payload)
             write_json(folder / "state.json", state)
             write_json(self.private / "active.json", {"id": run_id})
@@ -162,7 +180,6 @@ class ExecutionManager:
             return state | {"status": "cancelling"}
 
     def resume(self, run_id):
-        require_autonomous_isolation()
         with self.lock:
             if self.active() or self.engine_busy():
                 raise BusyError("An AgentBridge run is already active.")
@@ -173,8 +190,13 @@ class ExecutionManager:
             request = read_json(folder / "request.json")
             if not request or request["dry_run"] or request["authorized"] is not True:
                 raise BusyError("This session has no authorized work to resume.")
+            if request.get("execution") != state.get("execution"):
+                raise ValueError("The original autonomous execution policy does not match the job record.")
+            require_autonomous_isolation(validate_execution(state.get("execution")))
             logged = RunHistory(self.root)
             journal = logged.artifact(logged.locate(run_id), "session.json")
+            if journal.get("execution") != state["execution"]:
+                raise ValueError("The session used a different execution backend or policy.")
             if not journal["plan"] or not journal["checkpoint"] or any(
                 call["purpose"] == "assessment" for call in journal["calls"]
             ):
@@ -207,6 +229,8 @@ def run_worker(root, run_id):
         token = CANCEL_REQUESTED.set(marker.is_file)
         try:
             payload = read_json(folder / "request.json")
+            if payload["mode"] != state["mode"] or payload["dry_run"] != state["dry_run"]:
+                raise ValueError("The saved request mode does not match the job record.")
             if marker.is_file():
                 state.update(status="cancelled", message="The owner cancelled the run.")
                 return
@@ -228,10 +252,13 @@ def run_worker(root, run_id):
                     engineering = EngineeringRun(project, payload["mode"], Git(find_git()), history,
                                                  worktree_root, payload.get("base_ref"))
                 if payload["mode"] == "autonomous":
+                    if payload.get("execution") != state.get("execution"):
+                        raise ValueError("The original autonomous execution policy does not match the job record.")
+                    runtime = select_backend(validate_execution(state.get("execution")))
                     policy = prepare_autonomous(root, engineering.project, payload["assignment"], payload["criteria"],
                                                 payload["policy"])
                     session = AutonomousSession(root, engineering, config, payload["assignment"], payload["criteria"],
-                                                policy)
+                                                policy, runtime=runtime)
                     result = session.run(dry_run=payload["dry_run"], resume=resume)
                 else:
                     result = workflow(payload["assignment"], config, history, dry_run=payload["dry_run"],

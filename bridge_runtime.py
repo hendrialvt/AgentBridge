@@ -13,10 +13,11 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from bridge_adapters import CANCEL_REQUESTED, Response
+from bridge_backend import DEFAULT_BACKEND
 from bridge_isolation import isolation_readiness
 from bridge_models import discover_models
 from bridge_projects import ProjectError, require, safe_path
-from bridge_snapshots import apply_changes, collect, directory_set, export_worktree, manifest, materialize
+from bridge_snapshots import ProjectSnapshot, materialize
 from isolation_auth import auth_profile
 from isolation_probe import Windows, icacls, isolated_environment, stage_runtime, wincheck
 
@@ -161,6 +162,8 @@ def isolated_checkout(files, working_directories, *, writable=False):
 class AppContainerBackend:
     """Restricted Windows execution with the existing fail-closed readiness gate."""
 
+    name = DEFAULT_BACKEND
+
     def require_ready(self):
         status = isolation_readiness()
         require(status["available"], "isolation_unavailable", status["message"])
@@ -173,23 +176,18 @@ class AppContainerBackend:
         raise ProjectError("isolation_unavailable", f"{provider} has no credential-separated execution transport.")
 
     def run_snapshot(self, engineering, build_command, timeout, *, stdin=None, write=False, cwd="."):
-        before = export_worktree(engineering)
-        directories = tuple(directory_set(before, engineering.project.working_directories))
-        snapshot_id = uuid4().hex
-        with isolated_checkout(before, directories, writable=write) as (windows, sid, package, python, source, env):
+        snapshot = ProjectSnapshot(engineering)
+        with isolated_checkout(snapshot.files, snapshot.directories, writable=write) as (
+                windows, sid, package, python, source, env):
             command = build_command(python)
             result, stdout, stderr = execute_isolated(
                 windows, command, source / cwd, env, sid, package, timeout, stdin=stdin)
             if not result.error:
-                after = collect(source, directories)
-                engineering.history.write(f"snapshot-{snapshot_id}.json", {
-                    "commit": engineering.worktree_head or engineering.head,
-                    "input": manifest(before), "output": manifest(after), "writable": write,
-                })
+                after = snapshot.record(source, writable=write)
                 if write and result.exit_code == 0:
-                    apply_changes(engineering, before, after, snapshot_id)
+                    snapshot.accept(after)
                 elif not write:
-                    require(after == before, "verification_changed_files",
+                    require(after == snapshot.files, "verification_changed_files",
                             "The isolated verifier changed the source snapshot.")
         return result, stdout, stderr
 

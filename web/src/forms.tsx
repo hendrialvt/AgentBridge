@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { ArrowRight, CircleHelp, FlaskConical, FolderGit2, Plus, RefreshCw, Save, ShieldCheck, Trash2 } from 'lucide-react'
 import { api, useLoad, efforts, models, type Catalog, type Detail, type Effort, type EngineConfig,
-  type Job, type Mode, type Policy, type Project, type Settings } from './api'
+  type ExecutionBackend, type ExecutionBinding, type Job, type Mode, type Policy, type Project, type Settings } from './api'
 import { authorizeChange } from './conversation'
 import { Blank, Button, EffortSelect, ErrorText, Field, ModelInput, PageTop, Panel } from './ui'
 
@@ -172,8 +172,9 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   const profiles = useLoad<Record<string, string>>('/profiles')
   const settings = useLoad<Settings>('/settings')
   const discovered = useLoad<Catalog>('/models')
-  type Isolation = { available: boolean; message: string; checks: Record<string, string> }
-  const isolation = useLoad<Isolation>('/autonomous')
+  type Isolation = { available: boolean; message: string; checks: Record<string, string>; execution: ExecutionBinding }
+  const [backend, setBackend] = useState<ExecutionBackend>(reuse?.session?.execution?.backend || 'appcontainer')
+  const isolation = useLoad<Isolation>('/autonomous?backend=' + backend)
   const [checkedIsolation, setCheckedIsolation] = useState<Isolation>()
   const [checkingIsolation, setCheckingIsolation] = useState(false)
   const [catalog, setCatalog] = useState<Catalog>()
@@ -218,6 +219,7 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
         max_review_cycles: cycles ? Number(cycles) : null, review_profile: profile,
         base_ref: mode === 'audit' ? base || null : null, dry_run: preview, authorized: preview ? false : authorized,
         criteria: mode === 'autonomous' ? lines(criteria) : null, policy: mode === 'autonomous' ? policy : null,
+        execution_backend: mode === 'autonomous' ? backend : null,
       })
       open(job.id)
     } catch (reason) { setError((reason as Error).message) }
@@ -225,7 +227,7 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   }
   const current = mode === 'discuss' ? undefined : projects.data?.[project]
   const autonomous = mode === 'autonomous'
-  const readiness = checkedIsolation || isolation.data
+  const readiness = [checkedIsolation, isolation.data].find(status => status?.execution.backend === backend)
   const available = catalog || discovered.data
   const limits = autonomous ? policy.max_invocations : mode === 'audit' ? 1 : Number(cycles || settings.data?.engine.max_review_cycles || 1) * 2
   const ready = Boolean(assignment.trim() && (mode === 'discuss' || project) &&
@@ -281,6 +283,15 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
         <Panel title="Execution">
           <div className="panel-body stack">
             <div className="limit-display"><span>Agent invocation limit</span><strong>{limits}</strong></div>
+            {autonomous && <Field label="Execution backend">
+              <select value={backend} onChange={e => {
+                setCheckedIsolation(undefined)
+                change(setBackend, e.target.value as ExecutionBackend)
+              }}>
+                <option value="appcontainer">Restricted AppContainer</option>
+                <option value="native-cli">Native CLI candidate</option>
+              </select>
+            </Field>}
             {autonomous
               ? <div className="notice" role="status"><ShieldCheck size={17} aria-hidden="true" /><span>
                 <strong>{readiness?.available ? 'Runtime ready'
@@ -295,13 +306,13 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
               <dl>{Object.entries({ codex: 'Codex authentication', antigravity: 'Antigravity authentication',
                 isolation: 'Isolation', snapshots: 'Snapshot transport', verification: 'Verification' }).map(([key, label]) =>
                 <div key={key}><dt>{label}</dt><dd>{readiness.checks[key]}</dd></div>)}</dl>
-              <Button disabled={checkingIsolation} onClick={async () => {
+              {backend === 'appcontainer' && <Button disabled={checkingIsolation} onClick={async () => {
                 setCheckingIsolation(true)
                 setError('')
                 try { setCheckedIsolation(await api<Isolation>('/autonomous/check-auth', 'POST')) }
                 catch (reason) { setError((reason as Error).message) }
                 finally { setCheckingIsolation(false) }
-              }}>{checkingIsolation ? 'Checking sign-in…' : 'Check provider sign-in'}</Button>
+              }}>{checkingIsolation ? 'Checking sign-in…' : 'Check provider sign-in'}</Button>}
             </>}
             <label className="authorize"><input type="checkbox" checked={authorized} onChange={e => setAuthorized(e.target.checked)} />
               <span>Authorize live agent calls for this assignment.</span></label>

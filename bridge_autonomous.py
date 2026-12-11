@@ -10,7 +10,7 @@ from agentbridge import (
     AGENTS, ROOT, REVIEW_PROFILES, History, record_structured_review, review_guidance_for, unique_object, utc_now,
 )
 from bridge_adapters import CodexAdapter, TOKEN_FIELDS
-from bridge_backend import ExecutionBackend, default_backend
+from bridge_backend import ExecutionBackend, default_backend, execution_binding
 from bridge_lock import replace_local_file
 from bridge_models import EFFORTS, MODEL_ID
 from bridge_projects import ProjectError, relative_path, require, safe_path, validate_verifiers
@@ -207,11 +207,13 @@ class AutonomousSession:
         self.criteria = {f"A{i}": item for i, item in enumerate(criteria, 1)}
         self.policy = policy
         self.backend = default_backend() if runtime is None else runtime
+        self.execution = execution_binding(self.backend.name)
         self.engineering.verification_runner = self.backend.verify
         self.history = engineering.history
         self.memory = ProjectMemory(root, engineering.project)
         self.state = {
-            "objective": objective, "criteria": self.criteria, "policy": asdict(policy), "plan": None,
+            "objective": objective, "criteria": self.criteria, "policy": asdict(policy),
+            "execution": self.execution, "plan": None,
             "tasks": {}, "calls": [], "checkpoints": [], "checkpoint": None, "starting_commit": None, "assessment": None,
             "outcome": None, "current_task": None,
         }
@@ -378,6 +380,8 @@ class AutonomousSession:
 
     def restore(self):
         saved = json.loads((self.history.path / "session.json").read_text(encoding="utf-8"))
+        require(saved.get("execution") == self.execution, "resume_policy",
+                "Resuming requires the original execution backend and policy version.")
         require(saved["objective"] == self.objective and saved["criteria"] == self.criteria
                 and json.dumps(saved["policy"], sort_keys=True) == json.dumps(asdict(self.policy), sort_keys=True),
                 "resume_policy", "Resuming requires the original objective and policy.")
@@ -404,6 +408,7 @@ class AutonomousSession:
                     for field in TOKEN_FIELDS}
         result = {
             "mode": "autonomous", "outcome": outcome, "project": self.engineering.project.name,
+            "execution": self.execution,
             "invocations": len(calls), "remaining_invocations": self.remaining, "error": error,
             "final_verdict": (self.state["assessment"] or {}).get("verdict"),
             "usage": {agent: total_calls([call for call in calls if call["provider"] == agent]) for agent in AGENTS},
@@ -444,6 +449,7 @@ class AutonomousSession:
         else:
             self.history.write("assignment.json", {"assignment": self.objective})
             self.history.write("config.json", {**asdict(self.config), "mode": "autonomous",
+                                               "execution": self.execution,
                                                "invocation_limit": self.policy.max_invocations,
                                                "review_profile": self.policy.minimum_profile, "dry_run": dry_run})
             self.history.event("project_selected", mode="autonomous", project=self.engineering.project.name)

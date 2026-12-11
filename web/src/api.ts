@@ -54,7 +54,11 @@ export type Policy = {
   reviewer_efforts: Effort[]; manager_model: string; manager_effort: Effort
   minimum_profile: string; checkpoints: boolean; disposable_confirmed: boolean
 }
+export type ExecutionBackend = 'appcontainer' | 'native-cli'
+export type ExecutionBinding = { backend: ExecutionBackend; policy: string }
+
 export type Session = {
+  execution?: ExecutionBinding
   objective: string; criteria: Record<string, string>; policy: Policy; checkpoint: string | null
   plan: { summary: string; disposition: string; tasks: {
     id: string; title: string; description: string; dependencies: string[]; criteria: string[]

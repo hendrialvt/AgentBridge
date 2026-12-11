@@ -297,6 +297,28 @@ class ControlCenterTests(unittest.TestCase):
         self.assertEqual(verify.call_count, 2)
         self.launch.assert_not_called()
 
+    def test_native_backend_preview_records_policy_and_rejects_live_authorization(self):
+        self.sign_in()
+        _, _, data = self.create_project(disposable=True)
+        self.assertEqual(self.client.put("/api/projects/fixture", json=data, headers=MUTATION).status_code, 200)
+        options = {"mode": "autonomous", "project": "fixture", "criteria": ["Keep the queue API."],
+                   "execution_backend": "native-cli", "policy": {"checkpoints": True, "disposable_confirmed": True}}
+        readiness = self.client.get("/api/autonomous", params={"backend": "native-cli"}).json()
+        self.assertFalse(readiness["available"])
+        self.assertEqual(readiness["execution"], {"backend": "native-cli", "policy": "native-cli-v1"})
+        self.assertEqual(self.submit(**options, dry_run=False, authorized=True).status_code, 400)
+        self.launch.assert_not_called()
+        job = self.submit(**options)
+        self.assertEqual(job.status_code, 202)
+        run_id = job.json()["id"]
+        self.assertEqual(job.json()["execution"], readiness["execution"])
+        run_worker(self.root, run_id)
+        details = self.client.get("/api/runs/" + run_id).json()
+        self.assertEqual(details["session"]["execution"], readiness["execution"])
+        self.assertEqual(details["result"]["outcome"], "dry_run")
+        self.agy.assert_not_called()
+        self.codex.assert_not_called()
+
     def test_abandoned_autonomous_invocation_is_recorded_as_uncertain(self):
         with patch("control_center.execution.isolation_readiness", return_value={"available": True}):
             job = self.manager.start({"mode": "autonomous", "dry_run": False, "authorized": True})

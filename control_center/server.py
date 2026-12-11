@@ -19,11 +19,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from agentbridge import History, REVIEW_PROFILES, ROOT, resolve_config
-from bridge_isolation import isolation_readiness
+from bridge_backend import DEFAULT_BACKEND
 from bridge_lock import Lease
 from bridge_models import discover_models
 from bridge_projects import ProjectError, safe_path
-from control_center.execution import ACTIVE, BusyError, ExecutionManager, require_autonomous_isolation
+from control_center.execution import ACTIVE, BusyError, ExecutionManager, execution_readiness, require_autonomous_isolation
 from control_center.storage import Projects, RunHistory, read_json, write_json
 from isolation_auth import authenticate
 
@@ -53,6 +53,7 @@ class Submission(BaseModel):
     authorized: StrictBool = False
     criteria: list[str] | None = Field(default=None, max_length=16)
     policy: dict | None = None
+    execution_backend: Literal["appcontainer", "native-cli"] | None = None
 
 
 class Authorization(BaseModel):
@@ -232,8 +233,8 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
         return catalog
 
     @app.get("/api/autonomous")
-    def autonomy_status():
-        return isolation_readiness()
+    def autonomy_status(backend: Literal["appcontainer", "native-cli"] = DEFAULT_BACKEND):
+        return execution_readiness(backend)
 
     @app.post("/api/autonomous/check-auth")
     def check_autonomy_authentication():
@@ -246,7 +247,7 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
                     checks[provider] = "Check unavailable"
                 else:
                     checks[provider] = "Verified" if result == 0 else "Sign-in not verified"
-        return isolation_readiness(checks)
+        return execution_readiness(authentication=checks)
 
     @app.get("/api/profiles")
     def profiles():
@@ -261,8 +262,10 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
             raise HTTPException(400, "A diff base is only available in AUDIT.")
         if not body.dry_run and not body.authorized:
             raise HTTPException(403, "Explicit owner authorization is required.")
+        if body.execution_backend is not None and body.mode != "autonomous":
+            raise HTTPException(400, "Execution backend selection applies to AUTONOMOUS.")
         if body.mode == "autonomous" and not body.dry_run:
-            require_autonomous_isolation()
+            require_autonomous_isolation(body.execution_backend or DEFAULT_BACKEND)
         return manager.start(projects.prepare(data))
 
     @app.get("/api/runs")

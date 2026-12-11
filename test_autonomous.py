@@ -41,6 +41,8 @@ def plan(*tasks):
 
 
 class StubRuntime:
+    name = "appcontainer"
+
     def require_ready(self):
         pass
 
