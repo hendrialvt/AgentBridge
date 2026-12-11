@@ -1,0 +1,15 @@
+{
+  "exit_code": 0,
+  "duration_seconds": 12.656,
+  "usage": {
+    "input_tokens": 12910,
+    "output_tokens": 199,
+    "cached_input_tokens": 0,
+    "reasoning_output_tokens": 0,
+    "total_tokens": null
+  },
+  "text": "{\n  \"verdict\": \"REVISION_REQUIRED\",\n  \"summary\": \"My intent is to propose a minimal design. Store expenses as a JSON list of records with a category and an integer amount in cents. Apply the same validation when saving and loading so persisted data meets the same rules as new expenses. Use standard-library unit tests to cover a JSON round trip, invalid inputs, category totals, and the empty summary.\",\n  \"findings\": [\n    {\n      \"severity\": \"LOW\",\n      \"blocking\": false,\n      \"blocking_basis\": \"Advisory for A2 and A3\",\n      \"description\": \"Python treats booleans as integers in isinstance checks, and whitespace-only strings pass a [REDACTED] check.\",\n      \"recommended_correction\": \"Reject booleans, floats, and nonpositive amounts explicitly. Treat whitespace-only categories as empty and cover these cases in the validation tests.\"\n    }\n  ]\n}",
+  "error": null,
+  "diagnostics": null,
+  "reported_session_usage": null
+}

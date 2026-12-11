@@ -9,14 +9,21 @@ from subprocess import list2cmdline
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from agentbridge import ROOT, REVIEW_PROFILES, History, record_structured_review, review_guidance_for
+from agentbridge import ROOT, REVIEW_PROFILES, History, record_structured_review, review_guidance_for, unique_object
 from bridge_adapters import AntigravityAdapter, CANCEL_REQUESTED, CodexAdapter
-from bridge_autonomous import EngineeringSession, distinct, structured, text
+from bridge_autonomous import EngineeringSession, distinct, text
 from bridge_plan import review_selection
 from bridge_projects import ProjectError, require, safe_path, validate_verifiers
 
 
 INTENTIONS = ("discuss", "propose", "implement", "review", "revise", "clarify", "blocker", "complete")
+PARTNER_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["intent", "summary"],
+    "properties": {"intent": {"type": "string", "enum": list(INTENTIONS)}, "summary": {"type": "string"}},
+}
+LEGACY_PARTNER_ERROR = {"kind": "malformed_output", "message": "The partner did not return a valid message."}
 OWNER_INPUT = {"stalled", "awaiting_clarification", "collaboration_blocked"}
 CONVERSATION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 
@@ -29,8 +36,22 @@ def prepare_collaboration(project, objective, criteria):
     validate_verifiers(project.verification)
 
 
+def legacy_partner_rejection(state):
+    collaboration = state.get("collaboration", {})
+    calls = state.get("calls", [])
+    return (state.get("outcome") == "error" and state.get("error") == LEGACY_PARTNER_ERROR
+            and collaboration.get("in_flight") is True and collaboration.get("next_turn") == "discuss_codex"
+            and collaboration.get("anchor") == "collaboration-base" and collaboration.get("changed_paths") == []
+            and state.get("checkpoint") == state.get("starting_commit") and state.get("checkpoints") == []
+            and len(calls) == 1 and calls[0].get("ordinal") == 1 and calls[0].get("provider") == "codex"
+            and calls[0].get("purpose") == "partner" and calls[0].get("status") == "uncertain"
+            and calls[0].get("exit_code") == 0 and calls[0].get("error") is None)
+
+
 def collaboration_offer(state):
     collaboration = state.get("collaboration")
+    if legacy_partner_rejection(state):
+        return {"turn": "discuss_codex", "ordinal": 2}
     if (not collaboration or not collaboration.get("anchor") or collaboration.get("in_flight") or state.get("outcome") in
             {"objective_completed", "stopped", "dry_run", "error"}
             or any(call["status"] in {"started", "uncertain"} for call in state["calls"])):
@@ -68,6 +89,20 @@ def normalized(value):
     return " ".join(value.casefold().split())
 
 
+def partner_message(raw):
+    kind = "invalid_partner_message"
+    try:
+        message = json.loads(raw, object_pairs_hook=unique_object)
+    except (TypeError, ValueError, RecursionError):
+        raise ProjectError(kind, "The partner response must be a JSON object with unique intent and summary fields.") from None
+    require(isinstance(message, dict), kind, "The partner response must be a JSON object.")
+    require("verdict" not in message, kind, "The partner returned a review verdict. Discussion requires intent and summary.")
+    require(message.keys() == {"intent", "summary"}, kind, "The partner response must contain exactly intent and summary.")
+    require(message["intent"] in INTENTIONS, kind, "The partner intent must be one of " + ", ".join(INTENTIONS) + ".")
+    require(text(message["summary"], 8000), kind, "The partner summary must be a nonblank string of at most 8,000 characters.")
+    return message
+
+
 class CollaborationSession(EngineeringSession):
     mode = "collaborate"
 
@@ -81,6 +116,7 @@ class CollaborationSession(EngineeringSession):
                                      self.criteria, objective)
         self.state["collaboration"] = {
             "next_turn": "discuss_codex" if discuss_first else "implement", "invocation_ceiling": ceiling,
+            "discuss_first": discuss_first,
             "review_profile": selection["effective_profile"], "review_profile_reason": selection["review_profile_reason"],
             "anchor": None, "changed_paths": [], "verification": None,
             "review": None, "messages": [], "instructions": [], "implementations": [], "blocker_signatures": [],
@@ -148,6 +184,7 @@ class CollaborationSession(EngineeringSession):
             adapter = AntigravityAdapter(self.config, self.engineering.cwd, implement=writing,
                                          conversation=self.implementation_conversation() if writing else None)
         else:
+            require(schema is not None, "collaboration_contract", "A Codex collaboration turn requires an explicit response schema.")
             adapter = CodexAdapter(self.config, ROOT, schema=schema, no_tools=True)
         response = self.call(provider, adapter, prompt, role=purpose, purpose=purpose)
         if response.error:
@@ -169,10 +206,16 @@ class CollaborationSession(EngineeringSession):
         return repeated
 
     def implement(self, previous, label):
-        response = self.communicate("antigravity", "implement", previous,
-            "Implement or revise the authorized files. Read the named files directly using permitted file tools. "
+        instructions = (
+            "Remediate the implementation using the latest blocking findings or failed verification. "
+            "Explain how your corrections address the feedback, or state what remains blocked. "
+            if self.collaboration["verification"] or self.collaboration["review"] else
+            "Implement the objective in the authorized files and summarize the changes you made. "
+        )
+        response = self.communicate("antigravity", "implement", previous, instructions +
+            "Read the named files directly using permitted file tools. "
             "Skip shell discovery, verification commands, staging, commits and permission escalation. "
-            "Address the acceptance criteria and blocking findings. Provide a nonempty final summary of actual edits or a blocker.")
+            "Follow the acceptance criteria. Give a nonempty final response in prose with your edits or blocker.")
         repeated_response = self.summarize("antigravity", response.text)
         candidate = self.snapshot(label + "-edits")
         signature = digest(candidate)
@@ -252,15 +295,21 @@ class CollaborationSession(EngineeringSession):
 
     def discuss(self, turn, snapshot, label):
         provider = "antigravity" if turn == "discuss_antigravity" else "codex"
-        response = self.communicate(provider, "partner", snapshot,
-            "Discuss the objective, offer a correction or challenge the previous proposal. Do not edit files or run commands. "
+        focus = ("Diagnose the failed verification and propose a correction. " if turn == "diagnose"
+                 else "Discuss the design, ask a clarifying question, or propose an implementation decision. ")
+        instructions = (focus + "Do not edit files or run commands. "
             f"Return one JSON object with a nonempty summary and intent chosen from {', '.join(INTENTIONS)}. "
             "Use prose in summary. Your recommendation does not authorize an action or complete the objective.")
-        message = structured(response, {"intent", "summary"}, "malformed_output", "The partner did not return a valid message.")
-        require(message["intent"] in INTENTIONS and text(message["summary"], 8000),
-                "malformed_output", "The partner message contained an invalid intention or summary.")
+        if provider == "codex":
+            with TemporaryDirectory(prefix="agentbridge-collaboration-") as folder:
+                schema_path = Path(folder) / "partner.schema.json"
+                schema_path.write_text(json.dumps(PARTNER_SCHEMA), encoding="utf-8")
+                response = self.communicate(provider, "partner", snapshot, instructions, schema_path)
+        else:
+            response = self.communicate(provider, "partner", snapshot, instructions)
         require(self.engineering.capture(label + "-after-discussion") == snapshot, "review_changed_files",
                 "The worktree changed during a discussion turn.")
+        message = partner_message(response.text)
         repeated = self.summarize(provider, message["summary"])
         intent = message["intent"]
         if intent in {"clarify", "blocker"}:
@@ -318,6 +367,7 @@ class CollaborationSession(EngineeringSession):
         if approval is None:
             self.history.write("assignment.json", {"assignment": self.objective})
             self.history.write("config.json", {**asdict(self.config), "mode": self.mode, "dry_run": dry_run,
+                                               "discuss_first": self.collaboration["discuss_first"],
                                                "invocation_limit": self.invocation_limit,
                                                "review_profile": self.collaboration["review_profile"]})
             self.history.event("run_started", mode=self.mode, dry_run=dry_run)
@@ -331,7 +381,12 @@ class CollaborationSession(EngineeringSession):
 
             def check_worktree():
                 self.engineering.check_recorded_worktree(self.collaboration["anchor"], f"resume-{len(self.state['calls'])}")
+                if legacy_partner_rejection(self.state):
+                    self.reconcile_partner_rejection()
 
+            if approval and legacy_partner_rejection(self.state):
+                require((self.engineering.parent / self.history.path.name).is_dir(), "continuation_unavailable",
+                        "Recovery requires the original collaboration worktree.")
             with self.engineering.session(dry_run=dry_run, resume=self.state if approval else None,
                                           check_reviewed_worktree=check_worktree if approval else None):
                 if not approval:
@@ -352,10 +407,37 @@ class CollaborationSession(EngineeringSession):
             if details["kind"] == "malformed_output" and self.state["calls"]:
                 self.state["calls"][-1]["status"] = "uncertain"
             outcome = "error"
+            if details["kind"] == "invalid_partner_message":
+                self.state["calls"][-1]["protocol_error"] = details
+                self.collaboration["in_flight"] = False
+                outcome = self.pause("partner_message_rejected", details["message"])
             if self.state["calls"] and self.state["calls"][-1].get("error") == details and self.state["calls"][-1]["status"] == "failed":
                 self.collaboration["in_flight"] = False
                 outcome = "quota_exhausted" if details["kind"] == "quota_exhausted" else "provider_unavailable"
             return self.finish(outcome, details)
+
+    def reconcile_partner_rejection(self):
+        call = self.state["calls"][0]
+        path = self.history.path / "01-codex.json"
+        safe_path(path)
+        require(path.is_file(), "continuation_unavailable", "The original completed Codex response is missing.")
+        try:
+            response = self.read(path.name)
+            raw = json.loads(response["text"], object_pairs_hook=unique_object)
+        except (OSError, KeyError, TypeError, ValueError, RecursionError):
+            raise ProjectError("continuation_unavailable", "The original Codex response cannot be validated.") from None
+        require(response.get("exit_code") == 0 and response.get("error") is None
+                and response.get("usage") == call["usage"] and isinstance(raw, dict)
+                and {"verdict", "summary", "findings"} <= raw.keys()
+                and self.engineering.capture("reconcile-partner") == ({}, ""), "continuation_unavailable",
+                "Recovery requires the original completed review-shaped response and unchanged baseline.")
+        details = {"kind": "invalid_partner_message",
+                   "message": "The original Codex discussion returned a review verdict."}
+        call.update(status="completed", protocol_error=details)
+        self.collaboration["in_flight"] = False
+        self.state.update(outcome="partner_message_rejected", error=details)
+        self.history.event("partner_response_reconciled", ordinal=1, error=details)
+        self.persist()
 
     def record_authorization(self, approval):
         self.history.event("collaboration_turn_authorized", **approval)

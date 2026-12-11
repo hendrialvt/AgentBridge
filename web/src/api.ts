@@ -118,6 +118,7 @@ export function outcomeLabel(mode: Mode, outcome?: string) {
   if (outcome === 'insufficient_allowance') return 'Insufficient allowance for the next complete cycle'
   if (outcome === 'review_cycle_limit') return 'Review cycle limit reached'
   if (outcome === 'awaiting_turn') return 'Awaiting owner authorization'
+  if (['invalid_partner_message', 'partner_message_rejected'].includes(outcome || '')) return 'Partner response rejected'
   if (outcome === 'stalled') return 'Paused for lack of progress'
   if (outcome === 'awaiting_clarification') return 'Awaiting owner clarification'
   if (outcome === 'collaboration_blocked') return 'Paused on a blocker'
