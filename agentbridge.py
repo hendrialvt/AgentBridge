@@ -20,6 +20,7 @@ from bridge_tasks import engineering_task
 ROOT = Path(__file__).resolve().parent
 MAX_REVIEW_CYCLES = 2
 MAX_INVOCATIONS = 4
+DIAGNOSTIC_LIMIT = 64 * 1024
 REVIEW_PROFILES = {
     "PRACTICAL": "Focus on explicit requirements, normal inputs, common edge cases, and meaningful regressions.",
     "STANDARD": "Evaluate correctness, maintainability, reliability, applicable security, and realistic failures.",
@@ -170,7 +171,14 @@ class History:
         return value
 
     def write(self, name, data):
-        self.write_text(name, json.dumps(self.redact(data), indent=2) + "\n", redact=False)
+        safe = self.redact(data)
+        diagnostics = safe.get("diagnostics") if isinstance(safe, dict) else None
+        streams = ("stdout", "stderr")
+        if isinstance(diagnostics, dict) and all(isinstance(diagnostics.get(key), str) for key in streams):
+            diagnostics["truncated"] = any(len(diagnostics[key]) > DIAGNOSTIC_LIMIT for key in streams)
+            for key in streams:
+                diagnostics[key] = diagnostics[key][:DIAGNOSTIC_LIMIT]
+        self.write_text(name, json.dumps(safe, indent=2) + "\n", redact=False)
 
     def write_text(self, name, data, *, redact=True):
         path = self.path / name

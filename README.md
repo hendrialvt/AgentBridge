@@ -53,6 +53,8 @@ ASSISTED uses the desktop-account provider CLIs with the same native sandbox opt
 
 If an authorization is interrupted before its task starts, authorize the eligible task again. A started or uncertain invocation still consumes its reservation and is never replayed. The original repository must still match its pinned commit and the preserved worktree must be clean at its last checkpoint. Tasks depending on uncertain work stay blocked. A failed configured verification stops the task before review. The Manager does not replan automatically, and a failed or interrupted assessment requires manual inspection of the checkpoints.
 
+An Antigravity `SUCCESS` envelope needs a nonempty final response before the controller can verify and review edits. The **Agents** tab shows sanitized stdout, stderr, working directory and command arguments for failed standalone Antigravity calls recorded by this version. A headless permission denial can leave a blank response and exit zero. Inspect the recorded Git diff before deciding how to proceed. An uncertain task remains charged and is ineligible for authorization, even if its worktree is clean.
+
 ### First supervised disposable-project demonstration
 
 1. Run `.\setup-web.ps1` when dependencies or the frontend build need setup, then run `.\start-web.ps1` from the checkout. Sign in at `http://127.0.0.1:8765`.

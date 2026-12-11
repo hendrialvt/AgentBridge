@@ -25,6 +25,10 @@ SECRET_ENV = re.compile(
     r"auth[_-]?token|client[_-]?secret|password|passwd|credential", re.I,
 )
 CANCEL_REQUESTED = ContextVar("cancel_requested", default=None)
+TOOL_DENIAL = re.compile(
+    r"permission check failed for (?:command|tool)|user denied permission to (?:run command|edit|write)|"
+    r"soft-denying tool confirmation|(?:file[- ]edit|write_file) permission denied", re.I,
+)
 
 
 @dataclass
@@ -35,6 +39,7 @@ class Response:
     usage: dict = field(default_factory=lambda: dict.fromkeys(TOKEN_FIELDS))
     text: str | None = None
     error: dict | None = None
+    diagnostics: dict | None = None
 
     def fail(self, kind, message):
         self.error = {"kind": kind, "message": message}
@@ -204,19 +209,28 @@ def run_process(command, cwd, timeout, stdin=None, env=None, *, output_limit=Non
     return result, stdout, stderr
 
 
-def invoke(command, cwd, timeout, parser, stdin=None, *, transport=None):
+def invoke(command, cwd, timeout, parser, stdin=None, *, transport=None, diagnose_antigravity=False):
     result, stdout, stderr = (transport or run_process)(command, cwd, timeout, stdin)
     diagnostic = stderr.decode("utf-8", errors="replace")
+
+    def report_failure(default_message):
+        if diagnose_antigravity and TOOL_DENIAL.search(diagnostic):
+            result.fail("permission_denied", "Antigravity reported a tool permission denial. See the agent diagnostics.")
+        else:
+            result.fail(failure_kind(diagnostic), default_message)
+
     try:
         failure = parser(stdout.decode("utf-8-sig"), result)
         if failure is not None:
             diagnostic += "\n" + failure
             if result.error is None:
-                result.fail(failure_kind(diagnostic), "The CLI reported an unsuccessful response.")
+                report_failure("The CLI reported an unsuccessful response.")
     except (ValueError, RecursionError) as exc:
         if result.error is None and result.exit_code == 0:
             kind = failure_kind(diagnostic)
-            if kind == "execution_failed":
+            if diagnose_antigravity and TOOL_DENIAL.search(diagnostic):
+                report_failure("The CLI reported an unsuccessful response.")
+            elif kind == "execution_failed":
                 if isinstance(exc, OutputFormatError):
                     message = str(exc)
                 elif isinstance(exc, UnicodeDecodeError):
@@ -228,8 +242,15 @@ def invoke(command, cwd, timeout, parser, stdin=None, *, transport=None):
                 result.fail("malformed_output", message)
             else:
                 result.fail(kind, "The CLI reported an authentication or usage error.")
+    if result.error is None and diagnose_antigravity and TOOL_DENIAL.search(diagnostic):
+        report_failure("The CLI reported an unsuccessful response.")
     if result.error is None and result.exit_code != 0:
-        result.fail(failure_kind(diagnostic), "The CLI reported failure. See its exit code in the run history.")
+        report_failure("The CLI reported failure. See its exit code in the run history.")
+    if diagnose_antigravity and result.error:
+        # History.write redacts and bounds the streams before persisting them.
+        result.diagnostics = {"cwd": str(cwd), "argv": command,
+                              "stdout": stdout.decode("utf-8", errors="replace"),
+                              "stderr": stderr.decode("utf-8", errors="replace")}
     return result
 
 
@@ -308,7 +329,8 @@ class AntigravityAdapter:
             "--mode", self.mode, "--sandbox", "--disable-slash-commands", "--output-format", "json",
             "--print=" + prompt,
         ]
-        return invoke(command, self.root, self.config.timeout_seconds, parse_antigravity, transport=transport)
+        return invoke(command, self.root, self.config.timeout_seconds, parse_antigravity, transport=transport,
+                      diagnose_antigravity=transport is None)
 
 
 class CodexAdapter:

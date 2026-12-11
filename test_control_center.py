@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 
 from agentbridge import History, ROOT
-from bridge_adapters import CANCEL_REQUESTED, Response, run_process
+from bridge_adapters import AntigravityAdapter, CANCEL_REQUESTED, Response, run_process
 from bridge_assisted import can_repair_plan
 from bridge_autonomous import Policy, eligible_task, validate_plan
 from bridge_lock import Lease
@@ -23,6 +23,7 @@ from test_autonomous import AUTHORITY, item, plan, response
 
 URL = "http://127.0.0.1:8765"
 MUTATION = {"Origin": URL, "X-AgentBridge": "local-ui"}
+REAL_ANTIGRAVITY_RUN = AntigravityAdapter.run
 
 
 class ControlCenterTests(unittest.TestCase):
@@ -224,6 +225,73 @@ class ControlCenterTests(unittest.TestCase):
         self.assertEqual(self.client.post(path + "/tasks/authorize", headers=MUTATION, json=authorization).status_code, 400)
         self.agy.assert_not_called()
         self.assertEqual(self.codex.call_count, 1)
+
+    def test_assisted_invalid_antigravity_output_never_advances_task(self):
+        self.sign_in()
+        target, git, data = self.create_project(disposable=True)
+        baseline = git.text(target, "rev-parse", "HEAD")
+        self.assertEqual(self.client.put("/api/projects/fixture", headers=MUTATION, json=data).status_code, 200)
+        self.codex.return_value = response(plan(item("first", "queue_demo.py", "A1")))
+        self.agy.side_effect = REAL_ANTIGRAVITY_RUN
+        envelope = {"status": "SUCCESS", "response": " \r\n", "usage": {
+            "input_tokens": 20458, "output_tokens": 251, "total_tokens": 20709}}
+        blank = json.dumps(envelope).encode()
+        cases = (
+            ("blank with clean worktree", blank, b"", False, "malformed_output"),
+            ("blank with edits", blank, b"", True, "malformed_output"),
+            ("tool permission denied", blank, b'permission check failed for command "Get-ChildItem -Force"',
+             False, "permission_denied"),
+            ("file edit denied", json.dumps(envelope | {"status": "ERROR", "error": "write_file permission denied"}).encode(),
+             b"", False, "permission_denied"),
+            ("edit denial despite final text", json.dumps(envelope | {"response": "Partial update."}).encode(),
+             b"write_file permission denied", True, "permission_denied"),
+            ("malformed JSON", b'{"status":', b"API_KEY=synthetic-private-stderr", False, "malformed_output"),
+        )
+        for label, stdout, stderr, changed, kind in cases:
+            with self.subTest(case=label):
+                submitted = self.submit(mode="assisted", project="fixture", authorized=True, dry_run=False,
+                                        criteria=["Set the default"], policy=AUTHORITY | {"max_invocations": 5})
+                self.assertEqual(submitted.status_code, 202, submitted.text)
+                run_id = submitted.json()["id"]
+                path = "/api/runs/" + run_id
+                run_worker(self.root, run_id)
+                authorization = {"task": "first", "authorized": True}
+                self.assertEqual(self.client.post(path + "/tasks/authorize", headers=MUTATION, json=authorization).status_code, 202)
+
+                def transport(command, cwd, timeout, stdin):
+                    self.assertEqual(cwd, self.root / "worktrees" / run_id)
+                    self.assertIn("accept-edits", command)
+                    self.assertIn("--sandbox", command)
+                    self.assertNotIn("--settings", command)
+                    self.assertIn('"allowed_source_paths": ["queue_demo.py"]', command[-1])
+                    self.assertIn("nonempty final response", command[-1])
+                    self.assertIn("report the blocker", command[-1])
+                    if changed:
+                        (cwd / "queue_demo.py").write_bytes(b"value = 1\n")
+                    return Response(exit_code=0, duration_seconds=11.953), stdout, stderr
+
+                with patch("bridge_adapters.run_process", side_effect=transport) as provider:
+                    run_worker(self.root, run_id)
+                provider.assert_called_once()
+                result = self.client.get(path).json()
+                self.assertEqual(result["result"]["error"]["kind"], kind)
+                self.assertEqual(result["result"]["remaining_invocations"], 3)
+                self.assertEqual(result["result"]["invocations"], 2)
+                self.assertEqual(result["session"]["checkpoints"], [])
+                self.assertFalse(any(name.startswith(("verification-", "review-")) for name in result["artifacts"]))
+                recorded = self.client.get(path + "/artifacts/02-antigravity.json").json()
+                self.assertEqual(recorded["diagnostics"]["stdout"], stdout.decode())
+                self.assertNotIn("synthetic-private-stderr", recorded["diagnostics"]["stderr"])
+                if stdout == blank:
+                    self.assertEqual(recorded["usage"]["input_tokens"], 20458)
+                    self.assertEqual(recorded["usage"]["output_tokens"], 251)
+                worktree = Path(result["result"]["worktree"])
+                git.verify_root(worktree)
+                self.assertEqual(git.clean(worktree), not changed)
+                self.assertEqual(self.client.post(path + "/tasks/authorize", headers=MUTATION, json=authorization).status_code, 400)
+        self.assertEqual(self.codex.call_count, len(cases))
+        self.assertEqual(git.text(target, "rev-parse", "HEAD"), baseline)
+        self.assertTrue(git.clean(target))
 
     def test_assisted_repairs_saved_uppercase_manager_plan_with_one_authorized_call(self):
         self.sign_in()

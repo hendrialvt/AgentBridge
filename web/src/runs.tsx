@@ -121,7 +121,8 @@ function Timeline({ events }: { events: RecordedEvent[] }) {
 type Finding = { severity: string; blocking: boolean; description: string; recommended_correction: string }
 type Review = { verdict: string; summary: string; findings: Finding[] }
 type Verification = { argv: string[]; cwd: string; exit_code: number | null; duration_seconds: number; stdout: string; stderr: string; error?: { message: string } }
-type AgentRecord = { text?: string | null; error?: { message: string }; duration_seconds?: number; usage?: Counts }
+type AgentRecord = { text?: string | null; error?: { message: string }; duration_seconds?: number; usage?: Counts;
+  diagnostics?: { cwd: string; argv: string[]; stdout: string; stderr: string; truncated: boolean } }
 type Change = { path: string; kinds: string[]; allowed: boolean }
 
 function Artifact({ id, name }: { id: string; name: string }) {
@@ -178,6 +179,14 @@ function Artifact({ id, name }: { id: string; name: string }) {
     {agent.error && <ErrorText>{agent.error.message}</ErrorText>}
     {agent.text ? <p className="agent-copy">{agent.text}</p> : <p className="muted">No final response recorded.</p>}
     <TokenList usage={agent.usage} />
+    {agent.diagnostics && <details>
+      <summary>Sanitized CLI diagnostics</summary>
+      <p>Working directory</p><pre className="log-block">{agent.diagnostics.cwd}</pre>
+      <p>Command arguments</p><pre className="log-block">{JSON.stringify(agent.diagnostics.argv, null, 2)}</pre>
+      <p>Standard output{agent.diagnostics.truncated ? ' or error output was truncated' : ''}</p>
+      <pre className="log-block">{agent.diagnostics.stdout || '(empty)'}</pre>
+      <p>Standard error</p><pre className="log-block">{agent.diagnostics.stderr || '(empty)'}</pre>
+    </details>}
   </div>
 }
 

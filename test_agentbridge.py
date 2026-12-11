@@ -149,6 +149,24 @@ class BridgeTests(unittest.TestCase):
             self.assertNotIn("fixture-private-", output)
         self.assertEqual(self.popen.call_count, 1)
 
+    def test_antigravity_diagnostics_retains_output_and_redacts_credentials(self):
+        raw = json.dumps({"status": "SUCCESS", "response": "  ", "api_key": "synthetic-private-value"}).encode()
+        self.run_workflow(process(raw, b"API_KEY=synthetic-private-stderr"))
+        saved = self.history_json("01-antigravity.json")["diagnostics"]
+        self.assertIn('"response": "  "', saved["stdout"])
+        self.assertNotIn("synthetic-private-value", saved["stdout"])
+        self.assertNotIn("synthetic-private-stderr", saved["stderr"])
+        self.assertEqual(saved["argv"], self.popen.call_args.args[0])
+        self.assertEqual(saved["cwd"], str(ROOT))
+
+    def test_accept_edits_keeps_valid_final_response(self):
+        adapter = AntigravityAdapter(self.config, ROOT, implement=True)
+        self.popen.return_value = process(agy("Updated the authorized file."))
+        result = adapter.run("Apply the requested file edit.")
+        self.assertEqual(result.text, "Updated the authorized file.")
+        self.assertIsNone(result.error)
+        self.assertIsNone(result.diagnostics)
+
     def test_accept_edits_success_without_final_text_remains_malformed(self):
         # The failed run retained a session ID and usage, but its raw JSON was not saved.
         # Replay each possible response field state behind that recorded validation failure.
