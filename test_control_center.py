@@ -12,8 +12,9 @@ from fastapi.testclient import TestClient
 from agentbridge import History, ROOT
 from bridge_adapters import CANCEL_REQUESTED, Response, run_process
 from bridge_assisted import can_repair_plan
+from bridge_autonomous import Policy, eligible_task, validate_plan
 from bridge_lock import Lease
-from bridge_projects import Git, find_git
+from bridge_projects import Git, Project, find_git
 from control_center.execution import ExecutionManager, job_path, run_worker
 from control_center.server import create_app
 from control_center.storage import read_json, write_json
@@ -228,7 +229,7 @@ class ControlCenterTests(unittest.TestCase):
         self.sign_in()
         _, _, data = self.create_project()
         self.assertEqual(self.client.put("/api/projects/fixture", headers=MUTATION, json=data).status_code, 200)
-        rejected = plan(item("T1", "queue_demo.py", "A1"))
+        rejected = plan(item("T1", "queue_demo.py", "A1") | {"criteria": ["A1 Set the default"]})
         rejected["summary"] = "Fixture password=synthetic-private-marker"
         first = response(rejected)
         first.usage.update(input_tokens=12883, output_tokens=350)
@@ -243,6 +244,7 @@ class ControlCenterTests(unittest.TestCase):
         run_worker(self.root, run_id)
         failed = self.client.get(path).json()
         self.assertIn("Invalid task ID 'T1'", failed["result"]["error"]["message"])
+        self.assertIn("A1 Set the default", failed["result"]["error"]["message"])
         self.assertTrue(failed["can_repair_plan"])
         self.assertEqual(failed["result"]["remaining_invocations"], 11)
         self.assertEqual(failed["result"]["usage"]["codex"]["input_tokens"], 12883)
@@ -271,8 +273,62 @@ class ControlCenterTests(unittest.TestCase):
         self.assertEqual(after["result"]["usage"]["codex"]["output_tokens"], 353)
         prompt = self.codex.call_args.args[1]
         self.assertIn("Invalid task ID 'T1'", prompt)
+        self.assertIn("A1 Set the default", prompt)
+        self.assertIn("validation_findings", prompt)
         self.assertNotIn("synthetic-private-marker", prompt)
         self.assertEqual(self.client.post(repair, headers=MUTATION, json={"authorized": True}).status_code, 409)
+        self.agy.assert_not_called()
+
+    def test_expense_manager_contract_from_archived_reply_to_eligible_task(self):
+        self.sign_in()
+        _, _, data = self.create_project(disposable=True)
+        data["allowed_paths"] = ["expenses.py", "test_expenses.py"]
+        self.assertEqual(self.client.put("/api/projects/fixture", headers=MUTATION, json=data).status_code, 200)
+        fixture = json.loads((ROOT / "test_fixtures" / "expense-manager-plan.json").read_text(encoding="utf-8"))
+        project = Project.from_dict("fixture", data, "develop")
+        policy = Policy.load(fixture["policy"], require_disposable=False)
+        replies = iter((fixture["rejected"], fixture["corrected"]))
+
+        def manager(adapter, prompt):
+            schema = json.loads(adapter.schema.read_text(encoding="utf-8"))
+            tasks = schema["properties"]["tasks"]
+            fields = tasks["items"]["properties"]
+            self.assertEqual(tasks["maxItems"], 1)
+            self.assertEqual(fields["criteria"]["items"]["enum"], list(fixture["criteria"]))
+            self.assertEqual(fields["verification"]["items"]["enum"], [1])
+            self.assertEqual(fields["paths"]["items"]["enum"], data["allowed_paths"])
+            self.assertEqual(fields["model"]["enum"], ["gemini-4-hydrogen-medium"])
+            self.assertEqual(fields["effort"]["enum"], ["low"])
+            self.assertEqual(fields["profile"]["enum"], ["PRACTICAL", "STANDARD", "STRICT"])
+            self.assertNotIn("status", fields)
+            self.assertEqual(set(fields), set(tasks["items"]["required"]))
+            example = json.loads(prompt.split("Example JSON:\n", 1)[1].split("\nSession data:\n", 1)[0])
+            self.assertEqual(example["tasks"][0]["paths"], data["allowed_paths"])
+            validate_plan(example, policy, project, fixture["criteria"], fixture["objective"], remaining=3)
+            return response(next(replies))
+
+        self.codex.side_effect = manager
+
+        def run_plan():
+            submitted = self.submit(mode="assisted", project="fixture", authorized=True, dry_run=False,
+                                    assignment=fixture["objective"], criteria=list(fixture["criteria"].values()),
+                                    policy=fixture["policy"])
+            self.assertEqual(submitted.status_code, 202, submitted.text)
+            run_id = submitted.json()["id"]
+            run_worker(self.root, run_id)
+            return self.client.get("/api/runs/" + run_id).json()
+
+        rejected = run_plan()
+        findings = rejected["result"]["error"]["findings"]
+        self.assertEqual(len([item for item in findings if ".criteria[" in item]), 8)
+        self.assertTrue(all(any(value in issue for issue in findings) for value in fixture["rejected"]["tasks"][0]["criteria"]))
+        self.assertTrue(any("Unexpected field" in issue and "status" in issue for issue in findings))
+        self.assertFalse(rejected["can_repair_plan"])
+        self.assertEqual(rejected["result"]["remaining_invocations"], 3)
+        accepted = run_plan()
+        self.assertEqual(accepted["result"]["outcome"], "awaiting_task", accepted["result"])
+        self.assertEqual(eligible_task(accepted["session"])["id"], "expense-tracker")
+        self.assertEqual(accepted["session"]["tasks"], {"expense-tracker": {"status": "pending"}})
         self.agy.assert_not_called()
 
     def test_cancel_queued_run_without_any_model_call(self):

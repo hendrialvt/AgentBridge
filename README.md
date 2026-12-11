@@ -33,6 +33,22 @@ The **Plan** tab shows the validated queue and the next eligible task. **Authori
 
 If the controller rejects a completed Manager plan, the Plan and Conversation views retain the sanitized response and its usage. **Repair Manager plan** requests explicit authorization for one more Codex call within the original session allowance. The Manager receives the validation diagnostic and the previous response, and the controller validates the entire replacement against the original policy and pinned repository baseline. A repaired plan still requires a separate authorization for each task. Each session allows one repair attempt. Uncertain calls stay recorded and are never replayed.
 
+### Manager response contract
+
+| Field | Contract |
+| --- | --- |
+| `disposition`, `summary`, `tasks` | `READY` supplies at least one ordered task. `BLOCKED` has an empty task list. `summary` is nonempty prose. The session schema caps tasks using the owner task limit and the calls remaining after the Manager request. |
+| `id`, `dependencies` | A unique task ID starts with an ASCII lowercase letter and uses only lowercase letters, digits and hyphens, up to 24 characters. Dependencies are distinct exact IDs of other tasks in the same plan. The controller resolves the graph and rejects unknown references, self-dependencies and cycles. |
+| `title`, `description` | Nonempty prose of at most 140 and 3,000 characters respectively. Local validation rejects NUL characters. |
+| `criteria` | Distinct exact owner IDs, such as `A1`. Put explanations in `description`. The session schema enumerates valid IDs and the controller verifies that the plan covers every criterion. |
+| `paths` | Distinct literal, repository-relative files. The schema uses exact paths and authorized directory prefixes. The controller validates canonical paths and rejects private or out-of-scope files. |
+| `verification` | Every configured integer verification ID in owner order. The schema constrains the allowed values and count. The controller checks the complete ordered list. |
+| `model`, `effort`, `profile` | The schema enumerates allowed Antigravity models, authorized Codex reviewer efforts and supported review profiles. Manager model and effort come from session policy. The controller derives the effective review profile from the requested profile and policy floor. |
+| `security_critical` | A boolean that can raise the effective review profile. The controller also checks the task and objective text for security-sensitive work. |
+| Task status and invocation budget | The controller initializes tasks as pending and releases them only after their dependencies complete and the applicable execution authorization is present. It reserves two calls per task and one for final assessment. Repair needs one additional approved call. A one-task session needs five initial calls to leave room for one repair. |
+
+The Manager receives a complete JSON example built from the session's authorized values. Invalid replies produce a list of findings with the rejected values and expected contract. An approved repair receives the full list and uses the same schema and validation pipeline. Final assessments use exact owner IDs in `criteria_met`, and `COMPLETE` requires every criterion and an empty blockers list.
+
 ASSISTED uses the desktop-account provider CLIs with the same native sandbox options as bounded DEVELOP. The worktree and Git checks control what AgentBridge accepts as project changes. Files outside the worktree and provider credentials remain at risk, tools may reach the network, and detached processes can survive cancellation. Verification runs with the local account’s permissions. Both AUTONOMOUS backends retain their own readiness gates.
 
 If an authorization is interrupted before its task starts, authorize the eligible task again. A started or uncertain invocation still consumes its reservation and is never replayed. The original repository must still match its pinned commit and the preserved worktree must be clean at its last checkpoint. Tasks depending on uncertain work stay blocked. A failed configured verification stops the task before review. The Manager does not replan automatically, and a failed or interrupted assessment requires manual inspection of the checkpoints.

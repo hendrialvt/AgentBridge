@@ -34,7 +34,7 @@ def item(identifier, path, criterion, dependencies=None):
     return {"id": identifier, "title": identifier.title(), "description": "Implement the recorded criterion.",
             "dependencies": dependencies or [], "criteria": [criterion], "paths": [path], "verification": [1],
             "model": "gemini-4-hydrogen-low", "effort": "medium", "profile": "PRACTICAL",
-            "status": "pending", "security_critical": False}
+            "security_critical": False}
 
 
 def plan(*tasks):
@@ -169,6 +169,28 @@ class AutonomousTests(unittest.TestCase):
             with self.subTest(expected=expected), self.assertRaises(ProjectError) as raised:
                 validate_plan(invalid, policy, self.project, criteria, "Improve the toggles")
             self.assertEqual(raised.exception.kind, expected)
+
+    def test_plan_reports_independent_failures_for_every_wire_field_and_budget(self):
+        criteria = {"A1": "Implement first", "A2": "Implement second"}
+        policy = Policy.load(AUTHORITY | {"max_tasks": 1, "max_invocations": 4})
+        valid = item("t1", "feature1.py", "A1") | {"criteria": ["A1", "A2"]}
+        bad = valid | {"id": "T1", "title": " ", "description": "\0", "paths": [".env", "../other.py"],
+                       "dependencies": ["missing", "T2"], "criteria": ["A1 explanation", "A2", "A2"],
+                       "verification": [True, 9], "model": "other-model", "effort": "high", "profile": "unknown",
+                       "security_critical": "true", "status": "pending", "effective_profile": "PRACTICAL"}
+        with self.assertRaises(ProjectError) as raised:
+            validate_plan(plan(bad) | {"summary": ""}, policy, self.project, criteria, "Improve toggles", remaining=2)
+        diagnostics = raised.exception.details["findings"]
+        for field in (".id", ".title", ".description", ".dependencies[0]", ".dependencies[1]", ".criteria[0]",
+                      ".criteria[2]", ".paths[0]", ".paths[1]", ".verification", ".model", ".effort", ".profile",
+                      ".security_critical", ".'status'", ".'effective_profile'", "summary:", "criteria:", "tasks:"):
+            with self.subTest(field=field):
+                self.assertTrue(any(field in entry for entry in diagnostics), diagnostics)
+        for payload, expected in ((plan(valid) | {"disposition": "ready"}, "Expected READY or BLOCKED"),
+                                  (plan(valid) | {"disposition": "BLOCKED"}, "BLOCKED requires an empty task list"),
+                                  (plan(valid) | {"tasks": None}, "Expected an array of task objects")):
+            with self.subTest(expected=expected), self.assertRaisesRegex(ProjectError, expected):
+                validate_plan(payload, policy, self.project, criteria, "Improve toggles")
 
     def test_multi_task_remediation_checkpoints_usage_and_conversation(self):
         first, second = item("first", "feature1.py", "A1"), item("second", "feature2.py", "A2", ["first"])

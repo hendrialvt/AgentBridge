@@ -117,7 +117,7 @@ h1 { margin: 0; font-size: clamp(1.75rem, 3vw, 2.2rem); line-height: 1.18; lette
 .table-filters select { width: auto; }
 .table-note { display: flex; align-items: center; gap: .45rem; padding: .75rem 1.05rem; color: var(--muted); font-size: 12px; }
 .empty, .error-message { display: flex; align-items: center; gap: .6rem; padding: 1.1rem; color: var(--muted); }
-.error-message { color: #ffd6da; background: #332630; border: 1px solid #59404b; border-radius: .5rem; }
+.error-message { color: #ffd6da; background: #332630; border: 1px solid #59404b; border-radius: .5rem; white-space: pre-line; }
 .empty svg, .error-message svg { flex-shrink: 0; }
 .workspace-layout, .project-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(255px, .37fr); align-items: start; gap: 1rem; }
 .project-layout { grid-template-columns: minmax(205px, .29fr) minmax(0, 1fr); }

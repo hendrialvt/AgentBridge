@@ -5,6 +5,7 @@ import json
 
 from bridge_adapters import Response
 from bridge_autonomous import ManagerSession, eligible_task, prepare_manager_policy
+from bridge_plan import required_calls
 from bridge_projects import ProjectError, require, safe_path
 
 
@@ -14,7 +15,7 @@ PLAN_ERRORS = {"invalid_plan", "invalid_path", "unauthorized_scope", "unauthoriz
 def can_repair_plan(state):
     calls = state.get("calls", [])
     return (not state.get("plan") and not state.get("tasks") and bool(state.get("starting_commit"))
-            and state.get("remaining_invocations", 0) > 0 and len(calls) == 1
+            and state.get("remaining_invocations", 0) >= 1 + required_calls(1) and len(calls) == 1
             and calls[0]["purpose"] == "plan" and calls[0]["status"] == "completed"
             and (state.get("error") or {}).get("kind") in PLAN_ERRORS)
 
@@ -30,7 +31,7 @@ def require_task(state, task_id):
             and not any(row["status"] == "running" for row in state["tasks"].values())
             and task is not None and task["id"] == task_id,
             "task_unavailable", "Authorize the next eligible task in the recorded plan.")
-    require(state["remaining_invocations"] >= 2 * pending + 1, "invocation_limit",
+    require(state["remaining_invocations"] >= required_calls(pending), "invocation_limit",
             "The remaining allowance cannot reserve implementation, review and final assessment.")
 
 
@@ -46,12 +47,12 @@ class AssistedSession(ManagerSession):
         artifact = self.history.path / "01-codex.json"
         safe_path(artifact)
         previous = json.loads(artifact.read_text(encoding="utf-8"))["text"]
-        diagnostic = self.state["error"]["message"]
+        findings = self.state["error"].get("findings", [self.state["error"]["message"]])
         try:
-            self.validate_plan_response(Response(text=previous))
+            self.validate_plan_response(Response(text=previous), remaining=self.remaining)
         except ProjectError as exc:
-            diagnostic = str(exc)
-        return self.plan(repair={"previous_response": previous, "validation_error": diagnostic})
+            findings = exc.details.get("findings", [str(exc)])
+        return self.plan(repair={"previous_response": previous, "validation_findings": findings})
 
     def run(self, *, dry_run=False, task_id=None, repair=False):
         self.config.validate()

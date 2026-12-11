@@ -264,6 +264,8 @@ function SessionPlan({ detail, authorize, submitting }: { detail: Detail; author
     </Panel>
     {rejected && <Panel title="Rejected Manager response"><div className="panel-body stack">
       <ErrorText>{detail.result.error?.message}</ErrorText>
+      {session.calls.length === 1 && session.remaining_invocations < 4 &&
+        <p>Repair requires one call plus three reserved for implementation, review, and final assessment.</p>}
       <pre className="diff-view">{rejected.text}</pre>
     </div></Panel>}
     <div className="overview-grid">{(['antigravity', 'codex'] as const).map(provider => {

@@ -1,0 +1,96 @@
+{
+  "objective": "Implement a minimal Python expense tracker in expenses.py with JSON file persistence, input validation, and spending summaries grouped by category.\n\nRepresent monetary amounts as integer cents to avoid floating-point precision issues.\n\nAdd automated unit tests in test_expenses.py using the Python standard library.\n\nKeep the implementation simple. Do not introduce external dependencies, databases, graphical interfaces, or unrelated functionality.",
+  "criteria": {
+    "A1": "Expenses can be saved to and loaded from a local JSON file.",
+    "A2": "Each expense contains a non-empty category and a positive integer amount in cents.",
+    "A3": "Invalid categories and amounts are rejected with ValueError.",
+    "A4": "Spending totals can be calculated and grouped by category.",
+    "A5": "An empty expense collection produces an empty summary.",
+    "A6": "Automated unit tests cover persistence, validation, and category summaries.",
+    "A7": "All configured verification tests pass.",
+    "A8": "Only expenses.py and test_expenses.py are modified."
+  },
+  "policy": {
+    "max_tasks": 1,
+    "max_invocations": 4,
+    "max_cycles": 1,
+    "implementation_models": [
+      "gemini-4-hydrogen-medium"
+    ],
+    "reviewer_efforts": [
+      "low"
+    ],
+    "manager_model": "gpt-6.2-sol",
+    "manager_effort": "low",
+    "minimum_profile": "STANDARD",
+    "checkpoints": true,
+    "disposable_confirmed": false
+  },
+  "rejected": {
+    "disposition": "READY",
+    "summary": "One task covers the expense tracker and its unit tests. Reserve two calls for the task and one for final assessment, for three of four allowed invocations in one cycle. Use the owner-configured checkpoint.",
+    "tasks": [
+      {
+        "id": "expense-tracker",
+        "title": "Implement and test the expense tracker",
+        "description": "Use Python 3.12 and the standard library to implement local JSON persistence, expense validation, and category totals. Add unittest coverage using synthetic data and temporary files.",
+        "dependencies": [],
+        "criteria": [
+          "A1 Save expenses to a local JSON file and load them with their values preserved.",
+          "A2 Require a string category with at least one non-whitespace character and a positive integer amount in cents.",
+          "A3 Raise ValueError for invalid categories and amounts, including booleans and floats, when accepting expenses or loading them from JSON.",
+          "A4 Sum integer cents per category across all expenses.",
+          "A5 Return an empty summary for an empty collection.",
+          "A6 Cover JSON round trips, invalid inputs, category totals, and the empty summary with standard-library unit tests.",
+          "A7 Pass configured verification ID 1.",
+          "A8 Modify only expenses.py and test_expenses.py."
+        ],
+        "paths": [
+          "expenses.py",
+          "test_expenses.py"
+        ],
+        "verification": [
+          1
+        ],
+        "model": "gemini-4-hydrogen-medium",
+        "effort": "low",
+        "profile": "STANDARD",
+        "status": "pending",
+        "security_critical": false
+      }
+    ]
+  },
+  "corrected": {
+    "disposition": "READY",
+    "summary": "One task covers the expense tracker and its unit tests. Reserve two calls for the task and one for final assessment, for three of four allowed invocations in one cycle. Use the owner-configured checkpoint.",
+    "tasks": [
+      {
+        "id": "expense-tracker",
+        "title": "Implement and test the expense tracker",
+        "description": "Use Python 3.12 and the standard library to implement local JSON persistence, expense validation, and category totals. Add unittest coverage using synthetic data and temporary files.",
+        "dependencies": [],
+        "criteria": [
+          "A1",
+          "A2",
+          "A3",
+          "A4",
+          "A5",
+          "A6",
+          "A7",
+          "A8"
+        ],
+        "paths": [
+          "expenses.py",
+          "test_expenses.py"
+        ],
+        "verification": [
+          1
+        ],
+        "model": "gemini-4-hydrogen-medium",
+        "effort": "low",
+        "profile": "STANDARD",
+        "security_critical": false
+      }
+    ]
+  }
+}
