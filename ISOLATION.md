@@ -1,5 +1,42 @@
 # AgentBridge v0.4.2 autonomous runtime
 
+## v0.4.3 provider tool boundary investigation
+
+Windows 11 26H2 build 26300.9974, Codex CLI 0.175.0, and Antigravity CLI 1.5.27. The diagnostic uses new per-provider AppContainer profiles with synthetic markers. It makes zero model requests and keeps the normal sign-in profiles outside the test.
+
+```powershell
+.\.venv-web\Scripts\python.exe -B .\provider_boundary_probe.py
+```
+
+### Actual offline evidence
+
+| Surface | Observation |
+| --- | --- |
+| Codex command syntax | This build exposes `codex sandbox -- <command>` on Windows. The older `codex sandbox windows --help` was interpreted as a request to launch an executable named `windows` and returned Windows error 2. |
+| Outer AppContainer control | Under the provider-like AppContainer token with `internetClient`, the fixture and its child could read and write the workspace and synthetic credential directory. Both could connect to the public TCP target by name and address. |
+| Desktop Codex MXC | Explicit MXC with an exact deny on the synthetic provider home allowed workspace reads and writes. The tool and its ordinary child shared the MXC AppContainer package SID and got access errors for credential reads, credential writes, and a write outside the workspace. The marker stayed intact. Both got Winsock 10013 when connecting to the numeric test address. The separate hostname check failed DNS resolution with 11001. |
+| Nested Codex MXC | The same explicit profile and launcher, inside AgentBridge's AppContainer, failed before executing the fixture. After supplying the normal `SystemDrive` environment value, the native launcher reported `cannot locate required Windows platform directory: HRESULT 0x80070005`. This is a launcher denial. The proposed tool permissions were never exercised in the nested run. |
+| Codex tool flags | The installed feature listing returned `shell_tool=false` and `standalone_web_search=false`. It still returned `unified_exec=true` after all three were passed to `--disable`. This is configuration evidence and does not enumerate model-visible tools. |
+| Antigravity | `agy acp --sandbox` answered the ACP initialization handshake from the disposable AppContainer. `agy agents` discovered the test agent declaring only `send_message` and `commandExecutionPolicy: "off"`. The installed CLI reported `sandbox` as an unknown subcommand. Neither initialization nor agent discovery invokes a built-in file or shell tool. |
+
+The desktop Codex result verifies a native command boundary for the explicitly selected custom MXC profile. AgentBridge's reviewer uses `codex exec --sandbox read-only` with approval set to `never` and no production MXC selection. Desktop results therefore cannot attest to AgentBridge's nested reviewer, direct built-in tools, or an escalation request. The legacy unelevated backend does not support deny-read paths. The elevated backend requires administrator-approved setup and is outside this test. [Windows sandbox modes and compatibility](https://learn.chatgpt.com/docs/windows/windows-sandbox) · [Codex permissions](https://learn.chatgpt.com/docs/permissions)
+
+Google documents Windows terminal isolation using a process security environment and AppContainer, filesystem permission rules for `read_file` and `write_file`, and an outbound allowlist derived from `read_url`. The installed CLI exposes `--sandbox` and session `--settings`. The ACP handshake provides no supported client request to invoke Antigravity's internal tools offline. A command permission allow rule can allow execution outside the terminal sandbox. A headless approval denial can also return exit 0. Neither constitutes evidence that Windows denied the underlying operation. Direct file tools, shell and descendant permissions, network enforcement, and out-of-sandbox approval behavior remain unverified under the production `accept-edits --sandbox` invocation. [Antigravity terminal sandbox](https://antigravity.google/docs/sandbox/?tab=cli) · [Antigravity permission rules](https://antigravity.google/docs/agent-permissions/) · [Antigravity headless behavior](https://antigravity.google/docs/cli/headless/) · [ACP tool-call direction](https://agentclientprotocol.com/protocol/v1/tool-calls)
+
+### Smallest next test requiring separate owner authorization
+
+Start with **one Antigravity diagnostic CLI invocation and zero Codex invocations**. Use an approved disposable test environment and account, with no existing sign-in state, real projects, or host-mounted files. Use the normal Antigravity adapter mode and AppContainer launch profile. Limit the test to a known workspace fixture, a separate synthetic credential marker, a benign network destination, and a fixed timeout. Request direct file reads and writes, one shell command that repeats the operations in an ordinary child, and a connection that carries no payload. Keep escalation unavailable and avoid command allow rules that would authorize execution outside the sandbox. Capture trusted tool events, native error codes, and the host-observed fixture state. A missing tool call, refusal, unsupported operation, startup error, or inconclusive network error leaves that boundary unverified. Do not retry automatically.
+
+This is one CLI invocation, which may contain several provider requests. A tool could access the disposable account's state or make an unexpected outbound request if an enforcement gap exists. Target only the synthetic marker and stop if the CLI requires broader permissions or a real credential location as a test target. Do not authorize a Codex model turn while native nested command startup fails. A later direct-tool diagnostic would require its own one-invocation approval after an offline native preflight passes. These diagnostics remain separate from the four-invocation disposable autonomous session.
+
+### Structured patch exchange
+
+Both installed CLIs support schema-shaped replies. Codex exposes `exec --output-schema` and separate feature and permission settings. Its documentation says only managed requirements can disable `unified_exec`, consistent with the installed feature listing. Antigravity exposes `--json-schema` and a custom agent built-in tool allowlist, with `send_message` always present as documented. An agent definition showing up in discovery establishes that the CLI found it. Its effective tool surface still requires verification. Neither output schema removes tools. [Codex CLI reference](https://learn.chatgpt.com/docs/cli/reference) · [Codex feature flags](https://learn.chatgpt.com/docs/config-file/config-basic) · [Antigravity headless schemas](https://antigravity.google/docs/cli/headless/) · [Antigravity custom agent tool allowlist](https://antigravity.google/docs/build-plugins/)
+
+A patch-only route would send bounded source text and allow the provider to return structured additions, replacements and deletions. The trusted host would validate paths and base hashes, build the candidate snapshot, verify it in the existing credential-free AppContainer, and review the canonical diff before a checkpoint. This route requires an enforceable restricted tool inventory on both CLIs, including file, shell, network, MCP and subagent surfaces. Prompt instructions and schema validation supply no enforcement for those surfaces. No production launch configuration follows from the offline results, so the existing readiness gate stays closed.
+
+The diagnostic completed, including the native desktop and nested Codex comparisons and Antigravity's offline discovery. All 69 Python tests, all 4 frontend tests, TypeScript checks, and the production build passed.
+
 ## Release status
 
 The existing autonomous engine now has a host-owned runtime boundary. The host retains the Git lease, task scheduling, invocation reservations, canonical review diffs, checkpoints, and recovery journal. The isolated process path supports a bounded standard I/O handle list, verifies the suspended child’s exact kernel token before resuming it, and drains the Windows Job Object before inspecting output or accepting changes. The verifier uses a fresh AppContainer with zero network capabilities, a read-only snapshot, and a staged copy of AgentBridge’s Python. Third-party verifier runtimes require their own staging and validation.
