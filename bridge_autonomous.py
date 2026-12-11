@@ -10,7 +10,7 @@ from agentbridge import (
     AGENTS, ROOT, REVIEW_PROFILES, History, record_structured_review, review_guidance_for, unique_object, utc_now,
 )
 from bridge_adapters import CodexAdapter, TOKEN_FIELDS
-from bridge_isolation import has_autonomous_isolation
+from bridge_runtime import AutonomousRuntime
 from bridge_lock import replace_local_file
 from bridge_models import EFFORTS, MODEL_ID, discover_models
 from bridge_projects import ProjectError, relative_path, require, safe_path, validate_verifiers
@@ -26,8 +26,6 @@ SECURITY = re.compile(r"\b(?:security|auth(?:entication|orization)?|credential|p
                       r"sandbox|privilege|csrf|xss|injection|access control)\b", re.I)
 PLAN_FIELDS = {"id", "title", "description", "dependencies", "criteria", "paths", "verification", "model",
                "effort", "profile", "status", "security_critical"}
-ISOLATION_MESSAGE = ("AUTONOMOUS requires a restricted Windows AppContainer. Antigravity filesystem "
-                     "confinement is unverified in the normal desktop process.")
 
 
 def text(value, maximum=3000):
@@ -200,13 +198,15 @@ class ProjectMemory:
 
 
 class AutonomousSession:
-    def __init__(self, root, engineering, config, objective, criteria, policy):
+    def __init__(self, root, engineering, config, objective, criteria, policy, *, runtime=None):
         self.root = root
         self.engineering = engineering
         self.config = config
         self.objective = objective
         self.criteria = {f"A{i}": item for i, item in enumerate(criteria, 1)}
         self.policy = policy
+        self.runtime = AutonomousRuntime() if runtime is None else runtime
+        self.engineering.verification_runner = self.runtime.verify
         self.history = engineering.history
         self.memory = ProjectMemory(root, engineering.project)
         self.state = {
@@ -237,7 +237,13 @@ class AutonomousSession:
                   "ordinal": call["ordinal"], "purpose": purpose}
         self.history.event("agent_started", **fields, remaining_invocations=self.remaining)
         self.history.show(f"[{role}] {provider} · {self.active_task or purpose} · {self.remaining} calls remain")
-        response = adapter.run(prompt)
+        try:
+            response = self.runtime.call(provider, adapter, prompt, self.engineering)
+        except ProjectError as error:
+            call.update(status="uncertain", error=error.details)
+            self.persist()
+            self.history.event("agent_finished", **fields, error=error.details)
+            raise
         self.history.write(f"{call['ordinal']:02d}-{provider}.json", asdict(response))
         call.update(status="completed" if not response.error else (
             "uncertain" if response.error["kind"] in {"cancelled", "timeout", "malformed_output", "execution_failed"}
@@ -432,7 +438,7 @@ class AutonomousSession:
     def run(self, *, dry_run=False, resume=False):
         self.config.validate()
         if resume:
-            require(has_autonomous_isolation(), "isolation_unavailable", ISOLATION_MESSAGE)
+            self.runtime.require_ready()
             self.restore()
         else:
             self.history.write("assignment.json", {"assignment": self.objective})
@@ -449,7 +455,8 @@ class AutonomousSession:
                     self.state["starting_commit"] = self.engineering.head
                 self.history.show("Dry run: policy and baseline validated. No Manager plan or AI invocation.")
                 return self.finish("dry_run", remember=False)
-            require(has_autonomous_isolation(), "isolation_unavailable", ISOLATION_MESSAGE)
+            if not resume:
+                self.runtime.require_ready()
             if not resume:
                 self.policy.validate_catalog(discover_models(self.config, ROOT), self.config.codex_model)
             with self.engineering.session(before_checkout=None if resume else self.plan,

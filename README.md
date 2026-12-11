@@ -1,4 +1,4 @@
-# AgentBridge v0.4.1
+# AgentBridge v0.4.2
 
 AgentBridge connects Antigravity and Codex on Windows using Python 3.12 and the standard library. It reads structured Codex verdicts, tracks each provider’s usage, and keeps private run history locally. The original proof of concept remains in `bridge.ps1`.
 
@@ -36,7 +36,7 @@ Conversation is the default run view. The Plan tab shows Manager recommendations
 
 ### Isolation and recovery
 
-Start the dashboard normally with `.\start-web.ps1`. In **Workspace**, select **AUTONOMOUS** and check isolation readiness under **Execution**. The desktop dashboard can preview autonomous sessions. The disposable probe verified the Windows boundary and a host-managed Git snapshot. Live execution and resume require a production worker with an eligible Windows AppContainer token and verified isolated provider sign-in. See the [Windows isolation feasibility report](ISOLATION.md).
+Start the dashboard with `.\start-web.ps1`. In **Workspace**, select **AUTONOMOUS** and check readiness under **Execution**. The trusted snapshot and Python verification paths passed offline tests. Live execution and resume stay blocked while access to provider credentials from agent-launched subprocesses remains unresolved. The dashboard supports dry runs and provider sign-in checks. See the [Windows isolation report](ISOLATION.md).
 
 Run the offline boundary probe from the checkout using the Python installed by setup. It creates a temporary per-user AppContainer and disposable fixtures, runs local tests, and prints the effective worker and child tokens. Keep test repositories under `disposable-projects\` or at `demo-project\` and use fixtures without sensitive data.
 

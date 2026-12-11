@@ -303,6 +303,7 @@ class EngineeringRun:
         self.worktree_head = None
         self.task_paths = None
         self.target_ref = None
+        self.verification_runner = None
 
     @property
     def cwd(self):
@@ -469,7 +470,10 @@ class EngineeringRun:
             safe_path(cwd)
             self.history.show(f"[verification] Running configured command {index} in {command.cwd}")
             self.history.event("verification_started", cycle=cycle, command=index, cwd=command.cwd, **event_fields)
-            result, stdout, stderr = run_process(command.argv, cwd, command.timeout_seconds)
+            if self.verification_runner is None:
+                result, stdout, stderr = run_process(command.argv, cwd, command.timeout_seconds)
+            else:
+                result, stdout, stderr = self.verification_runner(self, command)
             record = {
                 "argv": list(command.argv), "cwd": command.cwd, "exit_code": result.exit_code,
                 "duration_seconds": result.duration_seconds, "error": result.error,

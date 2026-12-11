@@ -14,7 +14,7 @@ def engineering_task(assignment, config, engineering, schema, guidance, call, re
     codex = CodexAdapter(config, schema.parent if task_id else engineering.cwd, schema=schema, no_tools=bool(task_id))
     requirements = {
         "assignment": assignment, "project_instructions": project.instructions,
-        "repository_root": str(engineering.root),
+        "repository_root": "." if task_id else str(engineering.root),
         "allowed_source_paths": sorted(engineering.task_paths) if task_id else list(project.allowed_paths),
         "authorized_working_directories": list(project.working_directories),
     }

@@ -8,6 +8,7 @@ import json
 from os.path import expandvars
 from pathlib import Path
 import secrets
+from subprocess import SubprocessError
 from time import monotonic
 from typing import Literal
 
@@ -24,6 +25,7 @@ from bridge_models import discover_models
 from bridge_projects import ProjectError, safe_path
 from control_center.execution import ACTIVE, BusyError, ExecutionManager, require_autonomous_isolation
 from control_center.storage import Projects, RunHistory, read_json, write_json
+from isolation_auth import authenticate
 
 
 PORT = 8765
@@ -232,6 +234,19 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
     @app.get("/api/autonomous")
     def autonomy_status():
         return isolation_readiness()
+
+    @app.post("/api/autonomous/check-auth")
+    def check_autonomy_authentication():
+        checks = {}
+        if not manager.engine_busy() and not manager.active():
+            for provider in ("codex", "antigravity"):
+                try:
+                    result = authenticate(provider, "status", announce=False)
+                except (OSError, RuntimeError, SubprocessError, AttributeError):
+                    checks[provider] = "Check unavailable"
+                else:
+                    checks[provider] = "Verified" if result == 0 else "Sign-in not verified"
+        return isolation_readiness(checks)
 
     @app.get("/api/profiles")
     def profiles():

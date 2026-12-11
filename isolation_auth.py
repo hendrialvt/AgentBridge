@@ -105,7 +105,7 @@ def run_worker(provider, action, package, *, internet):
                        (line.partition(b"\t") for line in result.stdout.splitlines())))
 
 
-def authenticate(provider, action):
+def authenticate(provider, action, *, announce=True):
     from bridge_lock import Lease
 
     executable = shutil.which(EXECUTABLES[provider])
@@ -142,7 +142,8 @@ def authenticate(provider, action):
                               home, env, sid, internet=internet)
         require(result in (0, 1), f"The isolated {provider} status check exited with code {result}.")
         message = ("ChatGPT sign-in verified" if provider == "codex" else "Authenticated model catalog verified")
-        print(f"{provider}: {message if not result else 'authentication not verified'} in a fresh AppContainer process.")
+        if announce:
+            print(f"{provider}: {message if not result else 'authentication not verified'} in a fresh AppContainer process.")
         return result
 
 

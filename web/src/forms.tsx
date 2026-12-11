@@ -172,7 +172,10 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   const profiles = useLoad<Record<string, string>>('/profiles')
   const settings = useLoad<Settings>('/settings')
   const discovered = useLoad<Catalog>('/models')
-  const isolation = useLoad<{ available: boolean; message: string }>('/autonomous')
+  type Isolation = { available: boolean; message: string; checks: Record<string, string> }
+  const isolation = useLoad<Isolation>('/autonomous')
+  const [checkedIsolation, setCheckedIsolation] = useState<Isolation>()
+  const [checkingIsolation, setCheckingIsolation] = useState(false)
   const [catalog, setCatalog] = useState<Catalog>()
   const [refreshing, setRefreshing] = useState(false)
   const [mode, setMode] = useState<Mode>(reuse?.mode || 'discuss')
@@ -222,6 +225,7 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   }
   const current = mode === 'discuss' ? undefined : projects.data?.[project]
   const autonomous = mode === 'autonomous'
+  const readiness = checkedIsolation || isolation.data
   const available = catalog || discovered.data
   const limits = autonomous ? policy.max_invocations : mode === 'audit' ? 1 : Number(cycles || settings.data?.engine.max_review_cycles || 1) * 2
   const ready = Boolean(assignment.trim() && (mode === 'discuss' || project) &&
@@ -279,19 +283,31 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
             <div className="limit-display"><span>Agent invocation limit</span><strong>{limits}</strong></div>
             {autonomous
               ? <div className="notice" role="status"><ShieldCheck size={17} aria-hidden="true" /><span>
-                <strong>{isolation.data?.available ? 'AppContainer token available'
-                  : isolation.data || isolation.error ? 'Live AUTONOMOUS unavailable' : 'Checking isolation'}</strong>
+                <strong>{readiness?.available ? 'Runtime ready'
+                  : readiness || isolation.error ? 'Live AUTONOMOUS unavailable' : 'Checking isolation'}</strong>
                 <br />{isolation.error ? 'The dashboard could not check isolation readiness. You can still run a dry run.'
-                  : isolation.data?.message || 'Waiting for the local server to check its Windows token.'}
+                  : readiness?.message || 'Waiting for the local server to check runtime readiness.'}
               </span></div>
               : <div className="notice"><ShieldCheck size={17} /><span>{mode === 'develop'
                 ? 'Changes stay in a Git worktree. Antigravity filesystem confinement is not established.'
                 : 'A dry run validates the setup without calling either agent.'}</span></div>}
+            {autonomous && readiness && <>
+              <dl>{Object.entries({ codex: 'Codex authentication', antigravity: 'Antigravity authentication',
+                isolation: 'Isolation', snapshots: 'Snapshot transport', verification: 'Verification' }).map(([key, label]) =>
+                <div key={key}><dt>{label}</dt><dd>{readiness.checks[key]}</dd></div>)}</dl>
+              <Button disabled={checkingIsolation} onClick={async () => {
+                setCheckingIsolation(true)
+                setError('')
+                try { setCheckedIsolation(await api<Isolation>('/autonomous/check-auth', 'POST')) }
+                catch (reason) { setError((reason as Error).message) }
+                finally { setCheckingIsolation(false) }
+              }}>{checkingIsolation ? 'Checking sign-in…' : 'Check provider sign-in'}</Button>
+            </>}
             <label className="authorize"><input type="checkbox" checked={authorized} onChange={e => setAuthorized(e.target.checked)} />
               <span>Authorize live agent calls for this assignment.</span></label>
             <Button disabled={busy || !ready} onClick={() => void submit(true)}><FlaskConical size={16} /> Dry run</Button>
             <Button tone="primary" disabled={busy || !ready || !authorized ||
-              (autonomous && (!isolation.data?.available || Boolean(isolation.error)))} onClick={() => void submit(false)}>
+              (autonomous && (!readiness?.available || Boolean(isolation.error)))} onClick={() => void submit(false)}>
               {busy ? 'Submitting…' : 'Start execution'} <ArrowRight size={16} /></Button>
           </div>
         </Panel>

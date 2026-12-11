@@ -21,7 +21,7 @@ ARTIFACT = re.compile(
     r"(?:assignment|config|result|project|acceptance|session|"
     r"(?:review|verification)-(?:[a-z][a-z0-9-]{0,23}-[12]|[12]|objective)|"
     r"(?:0[1-9]|1[0-9]|2[0-6])-(?:antigravity|codex)|changes-[a-z0-9-]{1,70})\.json|"
-    r"(?:staged-)?diff-[a-z0-9-]{1,70}\.patch|events\.jsonl"
+    r"(?:staged-)?diff-[a-z0-9-]{1,70}\.patch|snapshot-[a-f0-9]{32}\.(?:json|patch)|events\.jsonl"
 )
 
 

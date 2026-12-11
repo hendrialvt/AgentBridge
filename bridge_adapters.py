@@ -147,8 +147,8 @@ def run_process(command, cwd, timeout, stdin=None, env=None):
     return result, stdout, stderr
 
 
-def invoke(command, cwd, timeout, parser, stdin=None):
-    result, stdout, stderr = run_process(command, cwd, timeout, stdin)
+def invoke(command, cwd, timeout, parser, stdin=None, *, transport=None):
+    result, stdout, stderr = (transport or run_process)(command, cwd, timeout, stdin)
     diagnostic = stderr.decode("utf-8", errors="replace")
     try:
         failure = parser(stdout.decode("utf-8-sig"), result)
@@ -245,13 +245,13 @@ class AntigravityAdapter:
         self.root = root
         self.mode = "accept-edits" if implement else "plan"
 
-    def run(self, prompt):
+    def run(self, prompt, *, transport=None):
         command = [
             self.config.antigravity_executable, "--model", self.config.antigravity_model,
             "--mode", self.mode, "--sandbox", "--disable-slash-commands", "--output-format", "json",
             "--print=" + prompt,
         ]
-        return invoke(command, self.root, self.config.timeout_seconds, parse_antigravity)
+        return invoke(command, self.root, self.config.timeout_seconds, parse_antigravity, transport=transport)
 
 
 class CodexAdapter:
@@ -261,7 +261,7 @@ class CodexAdapter:
         self.schema = schema if schema is not None else root / "review.schema.json"
         self.no_tools = no_tools
 
-    def run(self, prompt):
+    def run(self, prompt, *, transport=None):
         command = [
             self.config.codex_executable, "exec", "--ignore-user-config", "--ephemeral",
             "--sandbox", "read-only", "--json", "--color", "never",
@@ -275,4 +275,5 @@ class CodexAdapter:
             command += ["--disable", "shell_tool", "--disable", "unified_exec", "--disable", "standalone_web_search",
                         "-c", "mcp_servers={}", "-c", 'web_search="disabled"']
         command += ["--output-schema", str(self.schema), "-"]
-        return invoke(command, self.root, self.config.timeout_seconds, parse_codex, prompt.encode("utf-8"))
+        return invoke(command, self.root, self.config.timeout_seconds, parse_codex, prompt.encode("utf-8"),
+                      transport=transport)

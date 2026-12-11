@@ -14,32 +14,25 @@ def _allows_autonomous(token):
     return token is not None and token["appcontainer"] and set(token["capabilities"]) <= {"S-1-15-3-1"}
 
 
-def isolation_readiness():
-    """Report the boundary available to the current dashboard worker launcher."""
-    try:
-        token = current_token()
-    except OSError:
-        return {"available": False, "code": "token_query_failed",
-                "message": "Windows could not verify the process token. You can still run a dry run."}
-    if token is None:
-        return {"available": False, "code": "windows_required",
-                "message": "Live AUTONOMOUS requires Windows AppContainer. You can still run a dry run."}
-    if not token["appcontainer"]:
-        return {"available": False, "code": "isolated_worker_unavailable",
-                "message": "This desktop dashboard has no isolated worker. The disposable probe verified "
-                           "snapshot editing with host-managed Git. Live AUTONOMOUS still requires "
-                           "verified sign-in in both dedicated provider profiles. "
-                           "Use isolation_auth.py to check Antigravity and Codex status. "
-                           "You can still run a dry run."}
-    if not _allows_autonomous(token):
-        return {"available": False, "code": "capabilities_rejected",
-                "message": "The AppContainer token has a capability AgentBridge does not allow. "
-                           "You can still run a dry run."}
-    return {"available": True, "code": "token_accepted",
-            "message": "Windows reports an AppContainer token with allowed capabilities."}
+def isolation_readiness(authentication=None):
+    """A token and verified sign-in cannot establish provider tool credential separation."""
+    return {
+        "available": False,
+        "code": "isolated_worker_unavailable" if os.name == "nt" else "windows_required",
+        "message": "Live AUTONOMOUS requires verified sign-in and credential separation for provider tools. "
+                   "A child with the provider's package identity can read its provider home. "
+                   "Production provider sandbox compatibility remains unverified. You can still run a dry run.",
+        "checks": {
+            "codex": (authentication or {}).get("codex", "Check available"),
+            "antigravity": (authentication or {}).get("antigravity", "Check available"),
+            "isolation": "Provider tool boundary blocked",
+            "snapshots": "Host-validated snapshot transport implemented",
+            "verification": "Credential-free Windows Python verifier implemented",
+        },
+    }
 
 
-def current_token():
+def current_token(process=None):
     """Read effective process token properties for diagnostics and enforcement."""
     # Check the kernel token. A project label, environment variable, or agent
     # command-line argument cannot stand in for this OS boundary.
@@ -59,7 +52,7 @@ def current_token():
     ]
     advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
     handle = wintypes.HANDLE()
-    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(handle)):
+    if not advapi.OpenProcessToken(process or kernel.GetCurrentProcess(), 0x0008, ctypes.byref(handle)):
         raise ctypes.WinError(ctypes.get_last_error())
 
     class SidAndAttributes(ctypes.Structure):

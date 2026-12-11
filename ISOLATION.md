@@ -1,12 +1,32 @@
-# AgentBridge v0.4.1 Windows isolation feasibility
+# AgentBridge v0.4.2 autonomous runtime
+
+## Release status
+
+The existing autonomous engine now has a host-owned runtime boundary. The host retains the Git lease, task scheduling, invocation reservations, canonical review diffs, checkpoints, and recovery journal. The isolated process path supports a bounded standard I/O handle list, verifies the suspended child’s exact kernel token before resuming it, and drains the Windows Job Object before inspecting output or accepting changes. The verifier uses a fresh AppContainer with zero network capabilities, a read-only snapshot, and a staged copy of AgentBridge’s Python. Third-party verifier runtimes require their own staging and validation.
+
+The snapshot exporter reads owner-authorized files from the host’s pinned and checked worktree. It stages regular files without repository metadata, rejects malformed and case-colliding paths, and records SHA-256 manifests on the host. Snapshot collection runs after job termination and limits snapshots to 4,096 entries, 8 MiB per file and 32 MiB total. The host validates additions, modifications and deletions against the current task, records a pre-import Git comparison, and uses the protected worktree’s canonical Git diff for independent review. Runtime and snapshot tests use offline fixtures.
+
+**Live provider execution stays blocked.** In the Windows regression test, a child with its provider parent’s AppContainer identity could read a synthetic credential marker in the provider home. A fresh verifier AppContainer could not read it. This establishes that distinct package identities protect the verifier from provider state and that the outer provider AppContainer alone cannot protect its own state from descendants. The installed CLI command flags and public sandbox documentation do not establish that the nested provider sandboxes deny access to these specific profile directories in this launch configuration. AgentBridge therefore has no enabled credentialed provider transport. The auth helper can check real sign-in, and successful checks leave the live gate closed. [Antigravity terminal sandbox](https://antigravity.google/docs/sandbox/) · [Codex Windows sandbox](https://learn.chatgpt.com/docs/windows/windows-sandbox)
+
+On the Windows validation machine, both status commands returned exit code 0. Codex confirmed ChatGPT sign-in and Antigravity returned its authenticated catalog from a fresh AppContainer. The credential-access test used synthetic data in a separate disposable profile.
+
+The Windows suite passed 69 Python tests, including the two-task isolated fixture run, six reserved invocations, local checkpoints, unauthorized-change rejection, identity mismatch, credential access, and cancellation. Four frontend tests, TypeScript checking, the production build, and the Windows boundary probe passed.
+
+### Start the dashboard and prepare the first live session
+
+Run `.\setup-web.ps1` to install or rebuild, then `.\start-web.ps1`. Open `http://127.0.0.1:8765`, sign in with the dashboard’s local access key, and choose **Workspace → AUTONOMOUS**. **Check provider sign-in** runs the existing no-inference status commands. **Dry run** validates the project and owner policy.
+
+The first live session is conditional on a future verified provider-tool boundary and the dashboard showing runtime readiness. Use a fresh disposable repository, register only the intended project paths and the absolute AgentBridge Python verifier, and choose one task, one cycle, and four invocations for planning, implementation, independent review, and assessment. Enter an observable acceptance criterion and run **Dry run**. The owner explicitly authorizes the four-call allowance before selecting **Start execution**. Inspect local checkpoints before accepting any changes. The current release cannot start this live session.
+
+## Earlier feasibility evidence
 
 The Windows sandbox passed the disposable filesystem, child-process and cancellation tests. The trusted host also exported a Git snapshot, verified the isolated edit against the original commit, and kept the source repository clean. Live AUTONOMOUS remains unavailable from the localhost dashboard while isolated sign-in and the production worker are pending. The probe makes no model calls.
 
 ## What the existing code requires
 
-- `bridge_autonomous.py` checks the live process token before model discovery and rechecks it before restoring a saved session. It owns task ordering, structured results, checkpoints, and cumulative invocation accounting.
+- `bridge_autonomous.py` checks runtime readiness before model discovery or restoring a saved session. It owns task ordering, structured results, checkpoints, and cumulative invocation accounting.
 - `bridge_adapters.py` starts Antigravity with its terminal sandbox and Codex with a read-only sandbox. Both use the current account's CLI configuration by default. The existing process cancellation relies on process-tree termination on Windows.
-- `control_center/execution.py` starts a detached Python worker with the dashboard's security context. The server and execution manager check readiness before accepting live starts or resumes. The engine independently checks its effective token. The disposable probe is separate from all three entry points.
+- `control_center/execution.py` starts a detached trusted controller with the dashboard's security context. The server, execution manager and engine check readiness before live starts or resumes. Each isolated runtime subprocess separately verifies the expected Windows token.
 - `bridge_projects.py` inspects the registered repository and runs `git worktree add` against it. The linked checkout needs the original repository's shared Git metadata for refs, objects and configuration. A grant scoped to the checkout does not cover those resources. [Git worktree details](https://git-scm.com/docs/git-worktree#_details)
 
 ## Windows boundary tested

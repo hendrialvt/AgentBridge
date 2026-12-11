@@ -286,9 +286,19 @@ class ControlCenterTests(unittest.TestCase):
         self.agy.assert_not_called()
         self.codex.assert_not_called()
 
+    def test_verified_authentication_does_not_unlock_provider_execution(self):
+        self.sign_in()
+        with patch("control_center.server.authenticate", return_value=0) as verify:
+            status = self.client.post("/api/autonomous/check-auth", headers=MUTATION).json()
+        self.assertFalse(status["available"])
+        self.assertEqual(status["checks"]["codex"], "Verified")
+        self.assertEqual(status["checks"]["antigravity"], "Verified")
+        self.assertIn("credential separation", status["message"])
+        self.assertEqual(verify.call_count, 2)
+        self.launch.assert_not_called()
+
     def test_abandoned_autonomous_invocation_is_recorded_as_uncertain(self):
-        appcontainer = {"appcontainer": True, "capabilities": ["S-1-15-3-1"]}
-        with patch("bridge_isolation.current_token", return_value=appcontainer):
+        with patch("control_center.execution.isolation_readiness", return_value={"available": True}):
             job = self.manager.start({"mode": "autonomous", "dry_run": False, "authorized": True})
         history = History(self.root / "runs", job["id"])
         history.write("session.json", {"calls": [{"status": "started", "task": "persist"}],

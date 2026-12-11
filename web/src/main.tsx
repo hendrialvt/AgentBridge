@@ -96,7 +96,7 @@ function Dashboard({ signedOut }: { signedOut: () => void }) {
     </aside>
     <div className="body">
       <header className="topbar"><span>Control Center <ChevronRight size={14} /> <strong>{title}</strong></span>
-        <span className="top-version">v0.4.1</span></header>
+        <span className="top-version">v0.4.2</span></header>
       <main className="content" id="main-content">{view}</main>
     </div>
   </div>

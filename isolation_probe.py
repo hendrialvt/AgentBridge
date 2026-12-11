@@ -77,6 +77,9 @@ class Windows:
             (kernel, "IsProcessInJob", W.BOOL, [handle, handle, C.POINTER(W.BOOL)]),
             (kernel, "WaitForSingleObject", dword, [handle, dword]),
             (kernel, "GetExitCodeProcess", W.BOOL, [handle, C.POINTER(dword)]),
+            (kernel, "ResumeThread", dword, [handle]),
+            (kernel, "TerminateJobObject", W.BOOL, [handle, W.UINT]),
+            (kernel, "QueryInformationJobObject", W.BOOL, [handle, C.c_int, ptr, dword, ptr]),
             (kernel, "OpenProcess", handle, [dword, W.BOOL, dword]),
             (kernel, "InitializeProcThreadAttributeList", W.BOOL,
              [ptr, dword, dword, C.POINTER(C.c_size_t)]),
@@ -109,11 +112,13 @@ class Windows:
         finally:
             self.LocalFree(C.cast(label, C.c_void_p))
 
-    def start_isolated(self, command, cwd, environment, sid, job, *, internet=False, console=False):
+    def start_isolated(self, command, cwd, environment, sid, job, *, internet=False, console=False,
+                       std_handles=None, expected_token=None):
         size = C.c_size_t()
-        self.InitializeProcThreadAttributeList(None, 2, 0, C.byref(size))
+        count = 3 if std_handles is not None else 2
+        self.InitializeProcThreadAttributeList(None, count, 0, C.byref(size))
         attributes = C.create_string_buffer(size.value)
-        wincheck(self.InitializeProcThreadAttributeList(attributes, 2, 0, C.byref(size)))
+        wincheck(self.InitializeProcThreadAttributeList(attributes, count, 0, C.byref(size)))
         internet_sid = C.c_void_p()
         try:
             security = SecurityCapabilities(sid, None, 0, 0)
@@ -122,22 +127,40 @@ class Windows:
                 capability = SidAndAttributes(internet_sid, 4)  # SE_GROUP_ENABLED
                 security = SecurityCapabilities(sid, C.addressof(capability), 1, 0)
             jobs = (W.HANDLE * 1)(job)
-            # Apply the token and job at creation, without inheriting any host handles.
-            for key, value in ((0x00020009, security), (0x0002000D, jobs)):
+            entries = [(0x00020009, security), (0x0002000D, jobs)]
+            if std_handles is not None:
+                handles = (W.HANDLE * len(set(std_handles)))(*sorted(set(std_handles)))
+                entries.append((0x00020002, handles))  # PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+            for key, value in entries:
                 wincheck(self.UpdateProcThreadAttribute(attributes, 0, key, C.byref(value),
                                                         C.sizeof(value), None, None))
             startup = StartupInfoEx()
             startup.startup.size = C.sizeof(startup)
+            if std_handles is not None:
+                startup.startup.flags = 0x100  # STARTF_USESTDHANDLES
+                startup.startup.stdin, startup.startup.stdout, startup.startup.stderr = std_handles
             startup.attributes = C.cast(attributes, C.c_void_p)
             info = ProcessInfo()
             args = C.create_unicode_buffer(subprocess.list2cmdline(command))
             block = C.create_unicode_buffer("\0".join(
                 f"{k}={v}" for k, v in sorted(environment.items(), key=lambda kv: kv[0].upper())) + "\0")
             flags = 0x00080000 | 0x00000400 | (subprocess.CREATE_NEW_CONSOLE if console else subprocess.CREATE_NO_WINDOW)
-            wincheck(self.CreateProcessW(command[0], args, None, None, False, flags, block,
+            if expected_token is not None:
+                flags |= 0x00000004  # CREATE_SUSPENDED
+            wincheck(self.CreateProcessW(command[0], args, None, None, std_handles is not None, flags, block,
                                          str(cwd), C.byref(startup), C.byref(info)))
-            self.CloseHandle(info.thread)
-            return info.process
+            try:
+                if expected_token is not None:
+                    require(current_token(info.process) == expected_token,
+                            "Windows did not assign the expected isolated process token.")
+                    require(self.ResumeThread(info.thread) == 1, "The isolated process could not start.")
+                return info.process
+            except BaseException:
+                self.TerminateJobObject(job, 1)
+                self.CloseHandle(info.process)
+                raise
+            finally:
+                self.CloseHandle(info.thread)
         finally:
             self.DeleteProcThreadAttributeList(attributes)
             if internet_sid:
@@ -403,7 +426,7 @@ def worker(root, role):
     unauthorized = root / "unauthorized"
     try:
         # Report the actual token before exercising the filesystem.
-        report = {"token": token, "accepted_by_engine": has_autonomous_isolation(), "pid": os.getpid()}
+        report = {"token": token, "allowed_token_capabilities": has_autonomous_isolation(), "pid": os.getpid()}
         fixture = authorized / "fixture.txt"
         report["authorized_read"] = fixture.read_text(encoding="utf-8") == "authorized"
         (authorized / f"{role}.txt").write_text(role, encoding="utf-8")
@@ -539,7 +562,7 @@ def exercise(windows, root, python, script, sid, options, listener):
             "Unauthorized directory changed.")
     for role, report in zip(("worker", "child"), reports):
         require(report["token"] == expected, f"Unexpected {role} token.")
-        require(report["accepted_by_engine"], f"The engine rejected the {role} token.")
+        require(report["allowed_token_capabilities"], f"The {role} token has unsupported capabilities.")
         require(report["authorized_read"] and (authorized / f"{role}.txt").read_text() == role,
                 f"{role} could not use the authorized folder.")
         require(all(report[key] for key in ("unauthorized_read_denied", "unauthorized_modify_denied",
