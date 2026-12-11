@@ -183,7 +183,7 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   const [project, setProject] = useState(reuse?.project || '')
   const [assignment, setAssignment] = useState(reuse?.assignment || '')
   const [criteria, setCriteria] = useState(Object.values(reuse?.session?.criteria || {}).join('\n'))
-  const [policy, setPolicy] = useState<Policy>(reuse?.session
+  const [policy, setPolicy] = useState<Policy>(reuse?.session?.policy
     ? { ...reuse.session.policy, checkpoints: false, disposable_confirmed: false } : defaultPolicy)
   const [agy, setAgy] = useState('')
   const [codex, setCodex] = useState('')
@@ -191,6 +191,8 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   const [cycles, setCycles] = useState('')
   const [profile, setProfile] = useState('STANDARD')
   const [base, setBase] = useState('')
+  const [ceiling, setCeiling] = useState(String(reuse?.session?.collaboration?.invocation_ceiling ?? ''))
+  const [discussFirst, setDiscussFirst] = useState(false)
   const [authorized, setAuthorized] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -218,7 +220,9 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
         antigravity_model: agy || null, codex_model: codex || null, codex_reasoning_effort: effort || null,
         max_review_cycles: cycles ? Number(cycles) : null, review_profile: profile,
         base_ref: mode === 'audit' ? base || null : null, dry_run: preview, authorized: preview ? false : authorized,
-        criteria: planned ? lines(criteria) : null, policy: planned ? policy : null,
+        criteria: planned || collaborate ? lines(criteria) : null, policy: planned ? policy : null,
+        invocation_ceiling: collaborate && ceiling ? Number(ceiling) : null,
+        discuss_first: collaborate && discussFirst,
         execution_backend: mode === 'autonomous' ? backend : null,
       })
       open(job.id)
@@ -228,12 +232,14 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   const current = mode === 'discuss' ? undefined : projects.data?.[project]
   const autonomous = mode === 'autonomous'
   const assisted = mode === 'assisted'
+  const collaborate = mode === 'collaborate'
   const planned = autonomous || assisted
   const readiness = [checkedIsolation, isolation.data].find(status => status?.execution.backend === backend)
   const available = catalog || discovered.data
-  const limits = planned ? policy.max_invocations : mode === 'audit' ? 1 : Number(cycles || settings.data?.engine.max_review_cycles || 1) * 2
+  const limits = collaborate ? ceiling || 'No ceiling' : planned ? policy.max_invocations : mode === 'audit' ? 1 : Number(cycles || settings.data?.engine.max_review_cycles || 1) * 2
   const ready = Boolean(assignment.trim() && (mode === 'discuss' || project) &&
-    (!planned || (lines(criteria).length && policy.checkpoints && (!autonomous || policy.disposable_confirmed))))
+    (!(planned || collaborate) || lines(criteria).length) &&
+    (!planned || (policy.checkpoints && (!autonomous || policy.disposable_confirmed))))
   return <>
     <PageTop title="Workspace" text="Prepare an assignment and choose how the agents should collaborate." />
     <ErrorText>{error || projects.error || profiles.error || settings.error}</ErrorText>
@@ -245,6 +251,7 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
               <Field label="Operating mode"><select value={mode} onChange={e => change(setMode, e.target.value as Mode)}>
                 <option value="discuss">DISCUSS · Advisory proposal</option><option value="develop">DEVELOP · Isolated implementation</option>
                 <option value="audit">AUDIT · Independent review</option><option value="assisted">ASSISTED · Manager plan and owner-authorized tasks</option>
+                <option value="collaborate">COLLABORATE · Supervised engineering conversation</option>
                 <option value="autonomous">AUTONOMOUS · Objective and tasks</option>
               </select></Field>
               <Field label="Project"><select value={mode === 'discuss' ? '' : project} disabled={mode === 'discuss'}
@@ -255,10 +262,10 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
             </div>
             {mode === 'audit' && <Field label="Diff base" hint="Optional commit or Git ref. Defaults to HEAD.">
               <input className="mono" value={base} onChange={e => change(setBase, e.target.value)} /></Field>}
-            <Field label={planned ? 'Engineering objective' : 'Owner assignment'}><textarea className="assignment-input" rows={9} value={assignment} maxLength={12000}
+            <Field label={planned || collaborate ? 'Engineering objective' : 'Owner assignment'}><textarea className="assignment-input" rows={9} value={assignment} maxLength={12000}
               placeholder="Describe the task, desired behavior, and acceptance criteria."
               onChange={e => change(setAssignment, e.target.value)} /></Field>
-            {planned && <Field label="Acceptance criteria" hint="One criterion per line. The Manager also uses the registered project instructions and project memory.">
+            {(planned || collaborate) && <Field label="Acceptance criteria" hint="One criterion per line. Registered project instructions and project memory provide context.">
               <textarea rows={4} value={criteria} onChange={e => change(setCriteria, e.target.value)} />
             </Field>}
           </div>
@@ -274,7 +281,7 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
             {!planned && <Field label="Review profile"><select value={profile} onChange={e => change(setProfile, e.target.value)}>
               {['PRACTICAL', 'STANDARD', 'STRICT'].map(value => <option key={value}>{value}</option>)}
             </select></Field>}
-            {mode !== 'audit' && !planned && <Field label="Maximum review cycles"><select value={cycles} onChange={e => change(setCycles, e.target.value)}>
+            {mode !== 'audit' && !planned && !collaborate && <Field label="Maximum review cycles"><select value={cycles} onChange={e => change(setCycles, e.target.value)}>
               <option value="">Use default</option><option value="1">1 review cycle</option><option value="2">2 review cycles</option>
             </select></Field>}
           </div>
@@ -286,6 +293,12 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
         <Panel title="Execution">
           <div className="panel-body stack">
             <div className="limit-display"><span>Agent invocation limit</span><strong>{limits}</strong></div>
+            {collaborate && <>
+              <Field label="Session invocation ceiling" hint="Optional. Leave blank to authorize each turn without a session ceiling.">
+                <input type="number" min={1} max={1000000} value={ceiling} onChange={e => change(setCeiling, e.target.value)} />
+              </Field>
+              <label className="authorize"><input type="checkbox" checked={discussFirst} onChange={e => change(setDiscussFirst, e.target.checked)} />Discuss with Codex first</label>
+            </>}
             {autonomous && <Field label="Execution backend">
               <select value={backend} onChange={e => {
                 setCheckedIsolation(undefined)
@@ -302,7 +315,9 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
                 <br />{isolation.error ? 'The dashboard could not check isolation readiness. You can still run a dry run.'
                   : readiness?.message || 'Waiting for the local server to check runtime readiness.'}
               </span></div>
-              : <div className="notice"><ShieldCheck size={17} /><span>{assisted
+              : <div className="notice"><ShieldCheck size={17} /><span>{collaborate
+                ? 'Live collaboration pauses for owner approval before each new provider call. The desktop-account CLIs may access unrelated files, credentials and the network. Git checks control accepted changes.'
+                : assisted
                 ? 'Uses the desktop-account CLIs. Worktrees and Git checks limit accepted edits. Unrelated files and provider credentials may remain accessible, tools may reach the network, and detached processes may survive cancellation.'
                 : mode === 'develop'
                 ? 'Changes stay in a Git worktree. Antigravity filesystem confinement is not established.'
@@ -320,7 +335,7 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
               }}>{checkingIsolation ? 'Checking sign-in…' : 'Check provider sign-in'}</Button>}
             </>}
             <label className="authorize"><input type="checkbox" checked={authorized} onChange={e => setAuthorized(e.target.checked)} />
-              <span>{assisted ? 'I accept these limits and authorize one Manager planning call.' : 'Authorize live agent calls for this assignment.'}</span></label>
+              <span>{collaborate ? 'Authorize the first provider turn.' : assisted ? 'I accept these limits and authorize one Manager planning call.' : 'Authorize live agent calls for this assignment.'}</span></label>
             <Button disabled={busy || !ready} onClick={() => void submit(true)}><FlaskConical size={16} /> Dry run</Button>
             <Button tone="primary" disabled={busy || !ready || !authorized ||
               (autonomous && (!readiness?.available || Boolean(isolation.error)))} onClick={() => void submit(false)}>

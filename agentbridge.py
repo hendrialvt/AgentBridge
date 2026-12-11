@@ -119,12 +119,13 @@ def unique_object(pairs):
     return obj
 
 
-def validate_review(text):
+def validate_review(text, *, criteria=None):
     def nonempty(value):
         return isinstance(value, str) and bool(value.strip())
 
     review = json.loads(text, object_pairs_hook=unique_object)
-    if not isinstance(review, dict) or review.keys() != {"verdict", "summary", "findings"}:
+    fields = {"verdict", "summary", "findings"} | ({"criteria_met"} if criteria is not None else set())
+    if not isinstance(review, dict) or review.keys() != fields:
         raise ValueError("Invalid review fields.")
     if review["verdict"] not in ("APPROVE", "REVISION_REQUIRED", "BLOCKED"):
         raise ValueError("Invalid review verdict.")
@@ -146,6 +147,13 @@ def validate_review(text):
         raise ValueError("An approval cannot contain blocking findings.")
     if review["verdict"] == "REVISION_REQUIRED" and not any(finding["blocking"] for finding in review["findings"]):
         raise ValueError("A revision requires a blocking finding.")
+    if criteria is not None:
+        covered = review["criteria_met"]
+        if (not isinstance(covered, list) or not all(isinstance(key, str) and key in criteria for key in covered)
+                or len(set(covered)) != len(covered)):
+            raise ValueError("Use distinct owner criterion IDs in criteria_met.")
+        if review["verdict"] == "APPROVE" and set(covered) != set(criteria):
+            raise ValueError("Approval must address every owner criterion.")
     return review
 
 
@@ -220,11 +228,11 @@ def review_guidance_for(review_profile):
     )
 
 
-def record_structured_review(history, response, cycle, label, event_fields):
+def record_structured_review(history, response, cycle, label, event_fields, *, criteria=None):
     if response.error:
         raise ProjectError(response.error["kind"], response.error["message"])
     try:
-        review = validate_review(response.text)
+        review = validate_review(response.text, criteria=criteria)
     except (ValueError, RecursionError):
         error = ProjectError("malformed_review", "Codex returned an invalid review verdict or findings.")
         history.event("review_rejected", cycle=cycle, error=error.details, **event_fields)

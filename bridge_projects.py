@@ -390,6 +390,20 @@ class EngineeringRun:
     def allows(self, path):
         return self.project.allows(path) and (self.task_paths is None or path in self.task_paths)
 
+    def check_recorded_worktree(self, recorded_label, check_label, *, require_changes=False):
+        inventory_path = self.history.path / f"changes-{recorded_label}.json"
+        patch = self.history.path / f"diff-{recorded_label}.patch"
+        safe_path(inventory_path)
+        safe_path(patch)
+        require(inventory_path.is_file() and patch.is_file(), "continuation_unavailable",
+                "The recorded diff and inventory are required.")
+        evidence = json.loads(inventory_path.read_text(encoding="utf-8"))
+        require(not require_changes or bool(evidence), "continuation_unavailable", "The reviewed worktree must contain edits.")
+        expected = {item["path"]: item["kinds"] for item in evidence if item["allowed"]}
+        inventory, diff = self.capture(check_label)
+        require(len(expected) == len(evidence) and inventory == expected and diff == patch.read_bytes().decode("utf-8"),
+                "reviewed_worktree_changed", "The worktree differs from the recorded snapshot.")
+
     def assert_repository(self):
         require(self.git.verify_root(self.root) == self.common
                 and self.git.text(self.root, "rev-parse", "--verify", "HEAD^{commit}") == (self.worktree_head or self.head),

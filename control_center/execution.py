@@ -13,6 +13,7 @@ from bridge_adapters import CANCEL_REQUESTED, child_env
 from bridge_assisted import AssistedSession, can_repair_plan, continuation_offer, prepare_assisted, require_task
 from bridge_autonomous import AutonomousSession, prepare_autonomous
 from bridge_backend import DEFAULT_BACKEND, execution_binding, select_backend, validate_execution
+from bridge_collaborate import CollaborationSession, prepare_collaboration, require_collaboration_step
 from bridge_isolation import isolation_readiness
 from bridge_lock import Lease
 from bridge_projects import EngineeringRun, Git, Project, ProjectError, find_git, safe_path
@@ -77,7 +78,7 @@ class ExecutionManager:
         except KeyError:
             result = {}
         timely = not state.get("resumed_at") or result.get("finished_at", "") >= state["resumed_at"]
-        if state["mode"] != "assisted" and timely and result.get("outcome") in {
+        if state["mode"] not in {"assisted", "collaborate"} and timely and result.get("outcome") in {
                 "approved", "blocked", "dry_run", "invocation_limit", "audit_findings", "error", "objective_completed"}:
             error = result.get("error") or {}
             state.update(status="cancelled" if error.get("kind") == "cancelled" else "finished",
@@ -85,6 +86,14 @@ class ExecutionManager:
         else:
             state.update(status="interrupted", ended=utc_now(),
                          message="The worker stopped before recording a final outcome.")
+            if state["mode"] == "collaborate" and run is not None:
+                journal = history.optional(run, "session.json", {})
+                if journal.get("collaboration", {}).get("in_flight"):
+                    for call in journal.get("calls", []):
+                        if call["status"] == "started":
+                            call["status"] = "uncertain"
+                    write_json(run / "session.json", journal)
+                    History(run.parent, run.name, reuse=True).event("worker_interrupted")
             if state["mode"] in ("autonomous", "assisted") and run is not None:
                 journal = history.optional(run, "session.json", {})
                 uncertain = set()
@@ -194,12 +203,18 @@ class ExecutionManager:
         return self.authorize_assisted_step(run_id)
 
     def authorize_assisted_step(self, run_id, *, task_id=None, continuation=None):
+        return self.authorize_step(run_id, "assisted", task_id=task_id, continuation=continuation)
+
+    def authorize_collaboration_step(self, run_id, approval):
+        return self.authorize_step(run_id, "collaborate", collaboration=approval)
+
+    def authorize_step(self, run_id, mode, *, task_id=None, continuation=None, collaboration=None):
         with self.lock:
             if self.active() or self.engine_busy():
                 raise BusyError("An AgentBridge run is already active.")
             state = self.state(run_id)
-            if not state or state["mode"] != "assisted" or state["dry_run"] or state["status"] in ACTIVE:
-                raise BusyError("This session cannot accept an ASSISTED authorization.")
+            if not state or state["mode"] != mode or state["dry_run"] or state["status"] in ACTIVE:
+                raise BusyError("This session cannot accept another turn authorization.")
             folder = job_path(self.root, run_id)
             with Lease(folder / "worker.lock") as available:
                 if not available:
@@ -208,7 +223,9 @@ class ExecutionManager:
                 run = logged.locate(run_id)
                 journal = logged.artifact(run, "session.json")
                 approval = None
-                if continuation is not None:
+                if collaboration is not None:
+                    require_collaboration_step(journal, collaboration)
+                elif continuation is not None:
                     approval = continuation_offer(journal, lambda name: logged.optional(run, name, None))
                     if not approval or any(approval.get(key) != value for key, value in continuation.items()):
                         raise BusyError("The reviewed task or the proposed continuation limits changed.")
@@ -222,8 +239,8 @@ class ExecutionManager:
                 marker.unlink(missing_ok=True)
                 queued = {key: value for key, value in state.items() if key not in ("ended", "outcome", "message")}
                 queued.update(status="queued", assisted_task=task_id,
-                              assisted_repair=task_id is None and approval is None,
-                              assisted_continuation=approval, resumed_at=utc_now())
+                              assisted_repair=mode == "assisted" and task_id is None and approval is None,
+                              assisted_continuation=approval, collaboration_step=collaboration, resumed_at=utc_now())
                 write_json(folder / "state.json", queued)
                 write_json(self.private / "active.json", {"id": run_id})
             try:
@@ -299,11 +316,12 @@ def run_worker(root, run_id):
                 task_id = state.get("assisted_task") if payload["mode"] == "assisted" else None
                 repair = payload["mode"] == "assisted" and state.get("assisted_repair") is True
                 continuation = state.get("assisted_continuation") if payload["mode"] == "assisted" else None
-                resume = state.get("resume_requested", False) or task_id is not None or repair or bool(continuation)
+                collaboration = state.get("collaboration_step") if payload["mode"] == "collaborate" else None
+                resume = state.get("resume_requested", False) or task_id is not None or repair or bool(continuation or collaboration)
                 history = History(history_root, run_id, reuse=resume)
                 engineering = None
                 if payload.get("project_config") is not None:
-                    mode = "develop" if payload["mode"] == "assisted" else payload["mode"]
+                    mode = "develop" if payload["mode"] in {"assisted", "collaborate"} else payload["mode"]
                     project = Projects(root).validate(payload["project"], payload["project_config"],
                                                       mode, probe=False,
                                                       engine=payload["settings"]["engine"])
@@ -323,6 +341,13 @@ def run_worker(root, run_id):
                     session = AssistedSession(root, engineering, config, payload["assignment"], payload["criteria"], policy)
                     result = session.run(dry_run=payload["dry_run"], task_id=task_id, repair=repair,
                                          continuation=continuation)
+                elif payload["mode"] == "collaborate":
+                    prepare_collaboration(engineering.project, payload["assignment"], payload["criteria"])
+                    session = CollaborationSession(root, engineering, config, payload["assignment"], payload["criteria"],
+                                                   ceiling=payload.get("invocation_ceiling"),
+                                                   discuss_first=payload.get("discuss_first", False),
+                                                   review_profile=payload["review_profile"])
+                    result = session.run(dry_run=payload["dry_run"], approval=collaboration)
                 else:
                     result = workflow(payload["assignment"], config, history, dry_run=payload["dry_run"],
                                       engineering=engineering, review_profile=payload["review_profile"])

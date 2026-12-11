@@ -12,6 +12,7 @@ from agentbridge import AGENTS, History, resolve_config
 from bridge_adapters import TOKEN_FIELDS
 from bridge_assisted import prepare_assisted
 from bridge_autonomous import ProjectMemory, prepare_autonomous
+from bridge_collaborate import prepare_collaboration
 from bridge_lock import replace_local_file
 from bridge_projects import Git, Project, find_git, relative_path, safe_path, validate_verifiers
 
@@ -20,8 +21,8 @@ RUN_ID = re.compile(r"\d{8}T\d{6}Z-[a-f0-9]{32}")
 LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 ARTIFACT = re.compile(
     r"(?:assignment|config|result|project|acceptance|session|"
-    r"(?:review|verification)-(?:[a-z][a-z0-9-]{0,23}-[1-9][0-9]?|[1-9][0-9]?|objective)|"
-    r"(?:0[1-9]|1[0-9]|2[0-6])-(?:antigravity|codex)|changes-[a-z0-9-]{1,70})\.json|"
+    r"(?:review|verification)-(?:turn-[1-9][0-9]*(?:-edits)?|[a-z][a-z0-9-]{0,23}-[1-9][0-9]?|[1-9][0-9]?|objective)|"
+    r"(?:0[1-9]|[1-9][0-9]+)-(?:antigravity|codex)|changes-[a-z0-9-]{1,70})\.json|"
     r"(?:staged-)?diff-[a-z0-9-]{1,70}\.patch|snapshot-[a-f0-9]{32}\.(?:json|patch)|events\.jsonl"
 )
 
@@ -123,7 +124,7 @@ class Projects:
             item = self.list().get(name)
             if item is None:
                 raise ValueError("Select a registered project.")
-            project = self.validate(name, item, "develop" if mode == "assisted" else mode, probe=False)
+            project = self.validate(name, item, "develop" if mode in {"assisted", "collaborate"} else mode, probe=False)
         elif name:
             raise ValueError("DISCUSS uses the AgentBridge workspace.")
         options = Namespace(**{key: submission.get(key) for key in (
@@ -135,6 +136,8 @@ class Projects:
                                submission.get("policy"))
         elif mode == "assisted":
             prepare_assisted(project, submission["assignment"], submission.get("criteria"), submission.get("policy"))
+        elif mode == "collaborate":
+            prepare_collaboration(project, submission["assignment"], submission.get("criteria"))
         if not submission["dry_run"]:
             executables = [config.codex_executable]
             if mode != "audit":
@@ -216,7 +219,7 @@ class RunHistory:
         latest = next((event for event in reversed(events) if event.get("event") == "review_validated"), {})
         if latest:
             result = result | {"latest_review": latest["verdict"]}
-            if (result.get("outcome") == "invocation_limit" and session and latest["verdict"] == "REVISION_REQUIRED"
+            if (result.get("outcome") == "invocation_limit" and session and "policy" in session and latest["verdict"] == "REVISION_REQUIRED"
                     and result.get("remaining_invocations", 0) > 0):
                 reason = ("review_cycle_limit" if latest.get("cycle", 0) >= session["policy"]["max_cycles"]
                           else "insufficient_allowance")
@@ -265,8 +268,11 @@ class RunHistory:
                     "time": event.get("time"), "role": event.get("role"), "task": event.get("task"),
                     "cycle": event.get("cycle"), "model": event.get("model") or summary["config"].get(f"{provider}_model"),
                     "text": artifact.get("text"), "error": event.get("error"), "duration_seconds": event.get("duration_seconds"),
-                    "usage": artifact.get("usage", event.get("usage")),
+                    "usage": artifact.get("usage", event.get("usage")), "prompt_bytes": event.get("prompt_bytes"),
+                    "reported_session_usage": artifact.get("reported_session_usage"),
                 })
+            elif kind == "collaboration_turn_authorized" and event.get("instruction"):
+                records.append({"id": f"event-{index}", "participant": "owner", "text": event["instruction"], **event})
             elif kind not in ("agent_started", "agent_finished"):
                 records.append({"id": f"event-{index}", "participant": "controller", **event})
         return records

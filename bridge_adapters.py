@@ -40,6 +40,7 @@ class Response:
     text: str | None = None
     error: dict | None = None
     diagnostics: dict | None = None
+    reported_session_usage: dict | None = None
 
     def fail(self, kind, message):
         self.error = {"kind": kind, "message": message}
@@ -318,19 +319,27 @@ def parse_codex(stdout, result):
 
 
 class AntigravityAdapter:
-    def __init__(self, config, root, *, implement=False):
+    def __init__(self, config, root, *, implement=False, conversation=None):
         self.config = config
         self.root = root
         self.mode = "accept-edits" if implement else "plan"
+        self.conversation = conversation
 
     def run(self, prompt, *, transport=None):
         command = [
             self.config.antigravity_executable, "--model", self.config.antigravity_model,
             "--mode", self.mode, "--sandbox", "--disable-slash-commands", "--output-format", "json",
-            "--print=" + prompt,
         ]
-        return invoke(command, self.root, self.config.timeout_seconds, parse_antigravity, transport=transport,
-                      diagnose_antigravity=transport is None)
+        if self.conversation is not None:
+            command.extend(["--conversation", self.conversation])
+        command.append("--print=" + prompt)
+        result = invoke(command, self.root, self.config.timeout_seconds, parse_antigravity, transport=transport,
+                        diagnose_antigravity=transport is None)
+        if self.conversation is not None:
+            # The resumed CLI envelope may report session totals. Keep the readings without adding them to per-call sums.
+            result.reported_session_usage = result.usage
+            result.usage = dict.fromkeys(TOKEN_FIELDS)
+        return result
 
 
 class CodexAdapter:

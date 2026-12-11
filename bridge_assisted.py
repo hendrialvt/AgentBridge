@@ -100,18 +100,10 @@ class AssistedSession(ManagerSession):
         label = f"{approval['task']}-{approval['cycle'] - 1}"
         task = next(item for item in self.state["plan"]["tasks"] if item["id"] == approval["task"])
         prior = read(f"review-{label}.json")
-        evidence = read(f"changes-{label}-after-review.json")
-        patch = self.history.path / f"diff-{label}-after-review.patch"
-        safe_path(patch)
-        require(evidence and patch.is_file(), "continuation_unavailable", "The reviewed diff and inventory are required.")
-        expected = {item["path"]: item["kinds"] for item in evidence if item["allowed"]}
-        saved_diff = patch.read_bytes().decode("utf-8")
-
         def check_worktree():
             self.engineering.task_paths = set(task["paths"])
-            inventory, diff = self.engineering.capture(f"{approval['task']}-{approval['cycle']}-continuation")
-            require(len(expected) == len(evidence) and inventory == expected and diff == saved_diff,
-                    "reviewed_worktree_changed", "The worktree differs from the recorded review. No continuation was run.")
+            self.engineering.check_recorded_worktree(f"{label}-after-review", f"{approval['task']}-{approval['cycle']}-continuation",
+                                                     require_changes=True)
 
         with self.engineering.session(resume=self.state, check_reviewed_worktree=check_worktree):
             self.state.setdefault("continuations", []).append(approval)

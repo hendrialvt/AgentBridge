@@ -196,6 +196,52 @@ class ControlCenterTests(unittest.TestCase):
         self.assertEqual(git.text(target, "rev-parse", "HEAD"), head)
         self.assertTrue(git.clean(target))
 
+    def test_collaboration_authorizes_one_turn_and_preserves_optional_ceiling_across_continuation(self):
+        self.sign_in()
+        target, git, data = self.create_project(disposable=True)
+        head = git.text(target, "rev-parse", "HEAD")
+        self.assertEqual(self.client.put("/api/projects/fixture", headers=MUTATION, json=data).status_code, 200)
+
+        def implement(adapter, prompt):
+            self.assertEqual(adapter.mode, "accept-edits")
+            (adapter.root / "queue_demo.py").write_text("value = 1\n")
+            return response("Updated the fixture")
+
+        self.agy.side_effect = implement
+        self.codex.return_value = response({"verdict": "APPROVE", "summary": "Verified the objective",
+                                            "criteria_met": ["A1"], "findings": []})
+        params = {"mode": "collaborate", "project": "fixture", "dry_run": False,
+                  "criteria": ["Set the value to 1"], "invocation_ceiling": 1}
+        self.assertEqual(self.submit(**params).status_code, 403)
+        started = self.submit(**params, authorized=True)
+        self.assertEqual(started.status_code, 202, started.text)
+        run_id = started.json()["id"]
+        path = "/api/runs/" + run_id
+        run_worker(self.root, run_id)
+        first = self.client.get(path).json()
+        self.assertEqual(first["result"]["outcome"], "invocation_limit", first["result"])
+        self.agy.assert_called_once()
+        self.codex.assert_not_called()
+        offer = first["collaboration_offer"]
+        self.assertEqual(offer, {"turn": "review", "ordinal": 2})
+        endpoint = path + "/collaboration/authorize"
+        self.assertEqual(self.client.post(endpoint, headers=MUTATION, json=offer | {"authorized": False}).status_code, 403)
+        self.assertEqual(self.client.post(endpoint, headers=MUTATION, json=offer | {"authorized": True}).status_code, 400)
+        continuation = offer | {"authorized": True, "invocation_ceiling": 2, "instruction": "Check the exact value."}
+        invalid = continuation | {"turn": "implement"}
+        self.assertEqual(self.client.post(endpoint, headers=MUTATION, json=invalid).status_code, 400)
+        submitted = self.client.post(endpoint, headers=MUTATION, json=continuation)
+        self.assertEqual(submitted.status_code, 202, submitted.text)
+        run_worker(self.root, run_id)
+        final = self.client.get(path).json()
+        self.assertEqual(final["result"]["outcome"], "objective_completed", final["result"])
+        self.assertEqual(final["result"]["invocations"], 2)
+        self.assertEqual(final["session"]["collaboration"]["invocation_ceiling"], 2)
+        self.assertIsNone(final["collaboration_offer"])
+        self.assertIn("Check the exact value.", self.codex.call_args.args[1])
+        self.assertIn("Updated the fixture", self.codex.call_args.args[1])
+        self.assertEqual(git.text(target, "rev-parse", "HEAD"), head)
+
     def test_expense_review_profile_and_saved_continuation_limits(self):
         saved = read_json(ROOT / "test_fixtures" / "expense-review-limit.json")
         task = saved["plan"]["tasks"][0]

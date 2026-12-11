@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 
 export const agents = { antigravity: 'Antigravity', codex: 'Codex' } as const
 export type Agent = keyof typeof agents
-export type Mode = 'discuss' | 'develop' | 'audit' | 'autonomous' | 'assisted'
+export type Mode = 'discuss' | 'develop' | 'audit' | 'autonomous' | 'assisted' | 'collaborate'
 export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
 export const efforts: Effort[] = ['minimal', 'low', 'medium', 'high', 'xhigh']
 export const models = {
@@ -47,6 +47,7 @@ export type RecordedEvent = {
   verdict?: string; command?: number; baseline?: string; worktree?: string; branch?: string
   outcome?: string; error?: { message: string } | null
   role?: string; model?: string; task?: string; status?: string
+  prompt_bytes?: number
 }
 export type Catalog = Partial<Record<Agent, { id: string; name: string; efforts?: Effort[] }[]>>
 export type Policy = {
@@ -56,9 +57,18 @@ export type Policy = {
 }
 export type ExecutionBackend = 'appcontainer' | 'native-cli'
 export type ExecutionBinding = { backend: ExecutionBackend; policy: string }
+export type CollaborationTurn = { turn: string; ordinal: number }
+export type Collaboration = {
+  next_turn: string; invocation_ceiling: number | null; review_profile: string; review_profile_reason: string
+  anchor: string | null; reason?: string; changed_paths: string[]
+  verification?: { passed: boolean; checks: { exit_code: number | null; output: string }[] } | null
+  review?: { verdict: string; summary: string; findings: { description: string; blocking: boolean; severity: string; blocking_basis?: string }[] } | null
+  completion?: { summary: string; criteria_met: string[]; checkpoint: string }
+}
 
 export type Session = {
   execution?: ExecutionBinding
+  collaboration?: Collaboration
   objective: string; criteria: Record<string, string>; policy: Policy; checkpoint: string | null
   plan: { summary: string; disposition: string; tasks: {
     id: string; title: string; description: string; dependencies: string[]; criteria: string[]; paths: string[]
@@ -71,6 +81,7 @@ export type Session = {
 }
 export type Message = Partial<RecordedEvent> & {
   id: string; participant: 'owner' | 'controller' | 'manager' | Agent; text?: string | null; time?: string | null
+  reported_session_usage?: Counts | null
 }
 export type Run = {
   id: string; config: Partial<EngineConfig> & { review_profile?: string; invocation_limit?: number }
@@ -87,6 +98,7 @@ export type Detail = Run & {
   acceptance?: Acceptance
   can_repair_plan?: boolean
   continuation?: { task: string; cycle: number; extra_invocations: number; invocation_limit: number } | null
+  collaboration_offer?: CollaborationTurn | null
 }
 export type UsageRow = { label: string; provider: Agent; invocations: number; usage: Counts }
 export type Usage = Record<'provider' | 'role' | 'model' | 'project' | 'day', UsageRow[]>
@@ -99,12 +111,18 @@ export const isActive = (job?: Job | null) => Boolean(job && ['queued', 'running
 
 export function outcomeLabel(mode: Mode, outcome?: string) {
   if (outcome === 'approved') return { discuss: 'Proposal approved', develop: 'Implementation approved',
-    audit: 'Audit passed', autonomous: 'Implementation approved', assisted: 'Implementation approved' }[mode]
+    audit: 'Audit passed', autonomous: 'Implementation approved', assisted: 'Implementation approved', collaborate: 'Implementation approved' }[mode]
   if (outcome === 'awaiting_task') return 'Awaiting task authorization'
   if (outcome === 'objective_completed') return 'Objective completed'
   if (outcome === 'invocation_limit') return 'Invocation limit reached'
   if (outcome === 'insufficient_allowance') return 'Insufficient allowance for the next complete cycle'
   if (outcome === 'review_cycle_limit') return 'Review cycle limit reached'
+  if (outcome === 'awaiting_turn') return 'Awaiting owner authorization'
+  if (outcome === 'stalled') return 'Paused for lack of progress'
+  if (outcome === 'awaiting_clarification') return 'Awaiting owner clarification'
+  if (outcome === 'collaboration_blocked') return 'Paused on a blocker'
+  if (outcome === 'quota_exhausted') return 'Provider quota exhausted'
+  if (outcome === 'provider_unavailable') return 'Provider unavailable'
   if (outcome === 'revision_required') return 'Revision required'
   if (outcome === 'verification_failed') return 'Verification failed'
   if (['execution_failed', 'malformed_output', 'permission_denied', 'authentication_failed', 'quota_exhausted', 'timeout'].includes(outcome || ''))

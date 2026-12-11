@@ -3,7 +3,7 @@ import { Activity, ArrowLeft, ArrowRight, Check, CircleStop, Clock3, Code2, Copy
 import { agents, api, count, counters, displayTime, human, isActive, outcomeLabel, useLoad,
   type Counts, type Detail, type Message, type Overview, type RecordedEvent, type Run, type Usage, type UsageRow } from './api'
 import { acceptEvent, safeInline, splitDiff } from './conversation'
-import { Badge, Blank, Button, ErrorText, NewAssignment, PageTop, Panel, RunTable, TokenList } from './ui'
+import { Badge, Blank, Button, ErrorText, Field, NewAssignment, PageTop, Panel, RunTable, TokenList } from './ui'
 
 export function OverviewPage({ open, openLive, workspace, history }: {
   open: (id: string) => void; openLive: (id: string) => void; workspace: () => void; history: () => void
@@ -69,7 +69,7 @@ export function HistoryPage({ open }: { open: (id: string) => void }) {
           onChange={e => setSearch(e.target.value)} /></label>
         <select aria-label="Filter by mode" value={mode} onChange={e => setMode(e.target.value)}>
           <option value="">All modes</option><option value="discuss">DISCUSS</option><option value="develop">DEVELOP</option>
-          <option value="audit">AUDIT</option><option value="assisted">ASSISTED</option><option value="autonomous">AUTONOMOUS</option>
+          <option value="audit">AUDIT</option><option value="assisted">ASSISTED</option><option value="collaborate">COLLABORATE</option><option value="autonomous">AUTONOMOUS</option>
         </select>
         <select aria-label="Filter by project" value={project} onChange={e => setProject(e.target.value)}>
           <option value="">All projects</option>{options((data || []).map(run => run.project)).map(value => <option key={value}>{value}</option>)}</select>
@@ -238,7 +238,10 @@ function Conversation({ messages, running }: { messages: Message[]; running?: Re
         {controller && <p>{label}</p>}{note && <p className="muted">{note}</p>}
         {message.text && <SafeMessage text={message.text} />}
         {message.error && <p className="warning-text">{message.error.message}</p>}
-        {message.usage && <details><summary>Recorded tokens</summary><TokenList usage={message.usage} /></details>}
+        {message.usage && <details><summary>Provider-reported tokens</summary><TokenList usage={message.usage} /></details>}
+        {message.reported_session_usage && <details><summary>Provider reading for resumed conversation</summary>
+          <TokenList usage={message.reported_session_usage} /></details>}
+        {message.prompt_bytes != null && <small>AgentBridge prompt · {count(message.prompt_bytes)} bytes</small>}
       </li>
     })}
     {running && <li className="conversation-item participant-controller"><strong>{running.role === 'manager' ? 'Manager'
@@ -322,6 +325,8 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
   const [tab, setTab] = useState('conversation')
   const [cancelling, setCancelling] = useState(false)
   const [authorizing, setAuthorizing] = useState(false)
+  const [ownerInstruction, setOwnerInstruction] = useState('')
+  const [newCeiling, setNewCeiling] = useState('')
   const [clock, setClock] = useState(Date.now())
   useEffect(() => {
     if (!isActive(detail?.state)) return
@@ -364,10 +369,16 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
   const active = isActive(detail.state)
   const last = [...detail.events].reverse().find(event => event.agent)
   const files = (prefix: string) => detail.artifacts.filter(name => name.startsWith(prefix))
-  const agentRecords = detail.artifacts.filter(name => /^\d{2}-(antigravity|codex)\.json$/.test(name))
+  const agentRecords = detail.artifacts.filter(name => /^\d{2,}-(antigravity|codex)\.json$/.test(name))
   const usage = detail.result.usage
   const outcome = outcomeLabel(detail.mode, detail.result.error?.kind || detail.result.outcome || detail.state?.status)
   const running = active && last?.event === 'agent_started' ? last : undefined
+  const collaboration = detail.session?.collaboration
+  const offer = detail.collaboration_offer
+  const calls = detail.session?.calls.length ?? 0
+  const requiresInstruction = ['stalled', 'awaiting_clarification', 'collaboration_blocked'].includes(detail.result.outcome || '')
+  const turnNames: Record<string, string> = { implement: 'Antigravity implementation', review: 'Codex independent review',
+    diagnose: 'Codex verification diagnosis', discuss_codex: 'Codex discussion', discuss_antigravity: 'Antigravity discussion' }
   const elapsed = detail.started && (active || detail.ended)
     ? Math.max(0, Math.round(((active ? clock : Date.parse(detail.ended!)) - Date.parse(detail.started)) / 1000)) : null
   const cancel = async () => {
@@ -383,6 +394,17 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
     try {
       const endpoint = continuation ? '/tasks/continue' : task ? '/tasks/authorize' : '/plan/repair'
       await api('/runs/' + id + endpoint, 'POST', { task, ...continuation, authorized: true })
+      window.location.hash = 'live/' + id
+      window.location.reload()
+    } catch (reason) { setError((reason as Error).message) }
+    finally { setAuthorizing(false) }
+  }
+  const authorizeCollaboration = async (turn: string, ordinal: number) => {
+    setAuthorizing(true); setError('')
+    try {
+      await api('/runs/' + id + '/collaboration/authorize', 'POST', { turn, ordinal, authorized: true,
+        instruction: turn === 'stop' ? null : ownerInstruction.trim() || null,
+        invocation_ceiling: turn !== 'stop' && newCeiling ? Number(newCeiling) : null })
       window.location.hash = 'live/' + id
       window.location.reload()
     } catch (reason) { setError((reason as Error).message) }
@@ -415,12 +437,12 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
     </div>
     <div className="run-stats">
       <div><span>Mode and project</span><strong>{detail.mode.toUpperCase()}</strong><small>{detail.project || 'AgentBridge'}</small></div>
-      <div><span>{active ? 'Current agent' : detail.session ? 'Recorded tasks' : 'Review cycles'}</span>
+      <div><span>{active ? 'Current agent' : collaboration ? 'Provider calls' : detail.session ? 'Recorded tasks' : 'Review cycles'}</span>
         <strong>{running?.role === 'manager' ? 'Manager' : running?.agent ? agents[running.agent]
-          : detail.session ? Object.keys(detail.session.tasks).length : detail.cycles ?? '—'}</strong>
+          : collaboration ? calls : detail.session ? Object.keys(detail.session.tasks).length : detail.cycles ?? '—'}</strong>
         <small>{active ? [last?.task, last?.cycle && 'Cycle ' + last.cycle].filter(Boolean).join(' · ') || 'Waiting'
           : detail.config.review_profile || 'Profile not recorded'}</small></div>
-      <div><span>Invocation allowance</span><strong>{detail.session?.remaining_invocations ?? detail.result.remaining_invocations
+      <div><span>Invocation allowance</span><strong>{collaboration?.invocation_ceiling === null ? 'No ceiling' : detail.session?.remaining_invocations ?? detail.result.remaining_invocations
         ?? [...detail.events].reverse().find(event => event.remaining_invocations !== undefined)?.remaining_invocations
         ?? detail.config.invocation_limit ?? '—'}</strong><small>calls remaining</small></div>
       <div><span>{detail.result.final_verdict ? 'Final verdict' : 'Latest review'}</span>
@@ -430,7 +452,39 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
       {['conversation', ...(['autonomous', 'assisted'].includes(detail.mode) ? ['plan'] : []), 'summary', 'timeline', 'agents', 'verification', 'findings', 'changes', 'acceptance'].map(name =>
         <button key={name} type="button" aria-pressed={tab === name} onClick={() => setTab(name)}>{name}</button>)}
     </div>
-    {tab === 'conversation' && <Conversation messages={detail.conversation || []} running={running} />}
+    {tab === 'conversation' && <>
+      <Conversation messages={detail.conversation || []} running={running} />
+      {collaboration && <Panel title="Collaboration evidence"><div className="panel-body stack">
+        {collaboration.reason && <p>{collaboration.reason}</p>}
+        <p>{collaboration.review_profile} review · {collaboration.review_profile_reason}</p>
+        <ul>{Object.entries(detail.session!.criteria).map(([key, value]) => <li key={key}><code>{key}</code> {value}</li>)}</ul>
+        {!!collaboration.changed_paths.length && <p>Changed files · {collaboration.changed_paths.join(', ')}</p>}
+        {collaboration.verification && <p>Verification · {collaboration.verification.passed ? 'Passed' : 'Failed'}</p>}
+        {collaboration.review && <>
+          <p>{collaboration.review.summary}</p>
+          {collaboration.review.findings.map((finding, index) => <p key={index}>
+            {finding.blocking ? 'Blocking' : 'Advisory'} · {finding.description}</p>)}
+        </>}
+        {collaboration.completion && <p>Approved checkpoint · <code>{collaboration.completion.checkpoint}</code></p>}
+        {offer && <>
+          <Field label={requiresInstruction ? 'Direction required to continue' : 'Additional instructions'}>
+            <textarea value={ownerInstruction} onChange={e => setOwnerInstruction(e.target.value)} maxLength={2000} rows={3} />
+          </Field>
+          {collaboration.invocation_ceiling !== null && <Field label="Increase total ceiling (optional)">
+            <input type="number" min={collaboration.invocation_ceiling + 1} max={1000000} value={newCeiling}
+              onChange={e => setNewCeiling(e.target.value)} />
+          </Field>}
+          <Button tone="primary" disabled={authorizing || (requiresInstruction && !ownerInstruction.trim()) ||
+            (collaboration.invocation_ceiling !== null && offer.ordinal > collaboration.invocation_ceiling && !newCeiling)}
+            onClick={() => { if (window.confirm('Authorize one provider call under the recorded scope' +
+              (newCeiling ? ` and increase the total invocation ceiling to ${newCeiling}` : '') + '?'))
+              void authorizeCollaboration(offer.turn, offer.ordinal) }}>
+            Authorize {turnNames[offer.turn] || offer.turn}</Button>
+        </>}
+        {!active && collaboration.anchor && !['stopped', 'objective_completed'].includes(detail.result.outcome || '') &&
+          <Button disabled={authorizing} onClick={() => void authorizeCollaboration('stop', calls + 1)}>Stop collaboration</Button>}
+      </div></Panel>}
+    </>}
     {tab === 'plan' && <SessionPlan detail={detail} authorize={task => void authorize(task)} submitting={authorizing} />}
     {tab === 'summary' && <div className="stack">
       <Panel title="Execution context"><dl className="metadata">

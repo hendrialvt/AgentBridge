@@ -167,6 +167,17 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertIsNone(result.diagnostics)
 
+    def test_resumed_antigravity_keeps_reported_counts_without_summing_session_totals(self):
+        identifier = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
+        adapter = AntigravityAdapter(self.config, ROOT, implement=True, conversation=identifier)
+        self.popen.return_value = process(agy("Updated", usage={"input_tokens": 220, "total_tokens": 230}))
+        result = adapter.run("Continue with the approved edits.")
+        argv = self.popen.call_args.args[0]
+        self.assertEqual(argv[argv.index("--conversation") + 1], identifier)
+        self.assertIn("--sandbox", argv)
+        self.assertEqual(result.reported_session_usage["input_tokens"], 220)
+        self.assertIsNone(result.usage["total_tokens"])
+
     def test_accept_edits_success_without_final_text_remains_malformed(self):
         # The failed run retained a session ID and usage, but its raw JSON was not saved.
         # Replay each possible response field state behind that recorded validation failure.

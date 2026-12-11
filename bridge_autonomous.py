@@ -152,50 +152,44 @@ class ProjectMemory:
         self.write("owner.json", data)
 
 
-class ManagerSession:
-    mode = "autonomous"
-    def __init__(self, root, engineering, config, objective, criteria, policy):
+class EngineeringSession:
+    def __init__(self, root, engineering, config, objective, criteria):
         self.root = root
         self.engineering = engineering
         self.config = config
         self.objective = objective
         self.criteria = {f"A{i}": item for i, item in enumerate(criteria, 1)}
-        self.policy = policy
         self.history = engineering.history
         self.memory = ProjectMemory(root, engineering.project)
         self.state = {
-            "objective": objective, "criteria": self.criteria, "policy": asdict(policy),
-            "plan": None,
-            "tasks": {}, "calls": [], "checkpoints": [], "checkpoint": None, "starting_commit": None, "assessment": None,
-            "outcome": None, "current_task": None,
+            "objective": objective, "criteria": self.criteria,
+            "calls": [], "checkpoints": [], "checkpoint": None, "starting_commit": None, "outcome": None,
         }
         self.active_task = None
 
     @property
-    def invocation_limit(self):
-        return self.policy.max_invocations + sum(row["extra_invocations"] for row in self.state.get("continuations", []))
-
-    @property
     def remaining(self):
-        return self.invocation_limit - len(self.state["calls"])
+        limit = self.invocation_limit
+        return None if limit is None else limit - len(self.state["calls"])
 
     def persist(self):
         self.history.write("session.json", {**self.state, "remaining_invocations": self.remaining})
 
     def call(self, provider, adapter, prompt, cycle=0, *, role=None, purpose=None):
-        require(self.remaining > 0, "invocation_limit", "The session invocation allowance is exhausted.")
+        require(self.remaining is None or self.remaining > 0, "invocation_limit", "The session invocation allowance is exhausted.")
         role = role or ("engineer" if provider == "antigravity" else "reviewer")
         config = adapter.config
         call = {"ordinal": len(self.state["calls"]) + 1, "provider": provider, "role": role,
                 "model": config.antigravity_model if provider == "antigravity" else config.codex_model,
                 "cycle": cycle, "task": self.active_task, "purpose": purpose, "status": "started", "usage": {},
-                "time": utc_now()}
+                "time": utc_now(), "prompt_bytes": len(prompt.encode("utf-8"))}
         self.state["calls"].append(call)
         self.persist()
-        fields = {"agent": provider, "cycle": cycle, "role": role, "task": self.active_task, "model": call["model"],
+        fields = {"prompt_bytes": call["prompt_bytes"], "agent": provider, "cycle": cycle, "role": role, "task": self.active_task, "model": call["model"],
                   "ordinal": call["ordinal"], "purpose": purpose}
         self.history.event("agent_started", **fields, remaining_invocations=self.remaining)
-        self.history.show(f"[{role}] {provider} · {self.active_task or purpose} · {self.remaining} calls remain")
+        allowance = "no ceiling" if self.remaining is None else f"{self.remaining} calls remain"
+        self.history.show(f"[{role}] {provider} · {self.active_task or purpose} · {allowance}")
         try:
             response = self.invoke_provider(provider, adapter, prompt)
         except ProjectError as error:
@@ -207,11 +201,71 @@ class ManagerSession:
         call.update(status="completed" if not response.error else (
             "uncertain" if response.error["kind"] in {"cancelled", "timeout", "malformed_output", "execution_failed"}
             else "failed"), usage=response.usage, error=response.error,
-                    duration_seconds=response.duration_seconds, exit_code=response.exit_code)
+                    duration_seconds=response.duration_seconds, exit_code=response.exit_code,
+                    provider_session_id=response.session_id)
         self.persist()
         self.history.event("agent_finished", **fields, usage=response.usage, duration_seconds=response.duration_seconds,
                            exit_code=response.exit_code, error=response.error)
         return response
+
+    def finish(self, outcome, error=None, *, remember=True):
+        self.state.update(outcome=outcome, error=error)
+        if "current_task" in self.state:
+            self.state["current_task"] = None
+        self.persist()
+        calls = self.state["calls"]
+        def total_calls(items):
+            return {field: sum(call["usage"][field] for call in items)
+                    if items and all(call["usage"].get(field) is not None for call in items) else None
+                    for field in TOKEN_FIELDS}
+        result = {
+            "mode": self.mode, "outcome": outcome, "project": self.engineering.project.name,
+            **({"execution": self.state["execution"]} if "execution" in self.state else {}),
+            "invocations": len(calls), "remaining_invocations": self.remaining, "invocation_limit": self.invocation_limit,
+            "error": error, "latest_review": self.state.get("latest_review"),
+            "final_verdict": (self.state.get("assessment") or {}).get("verdict") or (
+                self.state.get("latest_review") if outcome == "objective_completed" else None),
+            "usage": {agent: total_calls([call for call in calls if call["provider"] == agent]) for agent in AGENTS},
+            "role_usage": {role: total_calls([call for call in calls if call["role"] == role])
+                           for role in ("manager", "engineer", "reviewer")},
+            "starting_commit": self.state["starting_commit"], "branch": self.engineering.branch,
+            "worktree": str(self.engineering.root) if self.engineering.branch else None,
+            "awaiting_acceptance": outcome == "objective_completed", "finished_at": utc_now(),
+        }
+        if self.engineering.branch:
+            git = self.engineering.git.executable
+            base = self.state["starting_commit"]
+            path = str(self.engineering.root)
+            commands = {
+                "inspect": [[git, "-C", path, "status", "--short"], [git, "-C", path, "diff", base, "HEAD"],
+                            [git, "-C", path, "log", "--reverse", "--oneline", f"{base}..HEAD"]],
+                "manual_steps": ["Inspect the worktree and recorded verification.",
+                                 "Select approved checkpoint commits in dependency order.",
+                                 "Apply selected commits manually to the intended target branch."],
+            }
+            if self.state["checkpoints"]:
+                commands["apply_after_manual_confirmation"] = [
+                    git, "-C", str(self.engineering.project.repository), "cherry-pick", *self.state["checkpoints"],
+                ]
+            self.history.write("acceptance.json", commands)
+        self.history.write("result.json", result)
+        self.history.event("run_finished", **result)
+        self.history.show(f"Outcome: {outcome}" + (f" · {error['message']}" if error else ""))
+        if remember:
+            self.remember()
+        return result
+
+class ManagerSession(EngineeringSession):
+    mode = "autonomous"
+
+    def __init__(self, root, engineering, config, objective, criteria, policy):
+        super().__init__(root, engineering, config, objective, criteria)
+        self.policy = policy
+        self.state.update(policy=asdict(policy), plan=None, tasks={}, assessment=None, current_task=None)
+
+    @property
+    def invocation_limit(self):
+        return self.policy.max_invocations + sum(row["extra_invocations"] for row in self.state.get("continuations", []))
 
     def manager(self, purpose, context, schema):
         config = replace(self.config, codex_model=self.policy.manager_model, codex_reasoning_effort=self.policy.manager_effort)
@@ -414,50 +468,6 @@ class ManagerSession:
 
     def budget_stop(self):
         return "invocation_limit" if self.remaining == 0 else "insufficient_allowance"
-
-    def finish(self, outcome, error=None, *, remember=True):
-        self.state.update(outcome=outcome, error=error, current_task=None)
-        self.persist()
-        calls = self.state["calls"]
-        def total_calls(items):
-            return {field: sum(call["usage"][field] for call in items)
-                    if items and all(call["usage"].get(field) is not None for call in items) else None
-                    for field in TOKEN_FIELDS}
-        result = {
-            "mode": self.mode, "outcome": outcome, "project": self.engineering.project.name,
-            **({"execution": self.state["execution"]} if "execution" in self.state else {}),
-            "invocations": len(calls), "remaining_invocations": self.remaining, "invocation_limit": self.invocation_limit,
-            "error": error, "latest_review": self.state.get("latest_review"),
-            "final_verdict": (self.state["assessment"] or {}).get("verdict"),
-            "usage": {agent: total_calls([call for call in calls if call["provider"] == agent]) for agent in AGENTS},
-            "role_usage": {role: total_calls([call for call in calls if call["role"] == role])
-                           for role in ("manager", "engineer", "reviewer")},
-            "starting_commit": self.state["starting_commit"], "branch": self.engineering.branch,
-            "worktree": str(self.engineering.root) if self.engineering.branch else None,
-            "awaiting_acceptance": outcome == "objective_completed", "finished_at": utc_now(),
-        }
-        if self.engineering.branch:
-            git = self.engineering.git.executable
-            base = self.state["starting_commit"]
-            path = str(self.engineering.root)
-            commands = {
-                "inspect": [[git, "-C", path, "status", "--short"], [git, "-C", path, "diff", base, "HEAD"],
-                            [git, "-C", path, "log", "--reverse", "--oneline", f"{base}..HEAD"]],
-                "manual_steps": ["Inspect the worktree and recorded verification.",
-                                 "Select approved checkpoint commits in dependency order.",
-                                 "Apply selected commits manually to the intended target branch."],
-            }
-            if self.state["checkpoints"]:
-                commands["apply_after_manual_confirmation"] = [
-                    git, "-C", str(self.engineering.project.repository), "cherry-pick", *self.state["checkpoints"],
-                ]
-            self.history.write("acceptance.json", commands)
-        self.history.write("result.json", result)
-        self.history.event("run_finished", **result)
-        self.history.show(f"Outcome: {outcome}" + (f" · {error['message']}" if error else ""))
-        if remember:
-            self.remember()
-        return result
 
 class AutonomousSession(ManagerSession):
     def __init__(self, root, engineering, config, objective, criteria, policy, *,

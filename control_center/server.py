@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from agentbridge import History, REVIEW_PROFILES, ROOT, resolve_config
 from bridge_assisted import can_repair_plan, continuation_offer
 from bridge_backend import DEFAULT_BACKEND
+from bridge_collaborate import collaboration_offer
 from bridge_lock import Lease
 from bridge_models import discover_models
 from bridge_projects import ProjectError, safe_path
@@ -42,7 +43,7 @@ class Login(BaseModel):
 class Submission(BaseModel):
     model_config = ConfigDict(extra="forbid")
     assignment: str = Field(min_length=1, max_length=12000)
-    mode: Literal["discuss", "develop", "audit", "autonomous", "assisted"]
+    mode: Literal["discuss", "develop", "audit", "autonomous", "assisted", "collaborate"]
     project: str | None = Field(default=None, max_length=64)
     antigravity_model: str | None = Field(default=None, max_length=120)
     codex_model: str | None = Field(default=None, max_length=120)
@@ -55,6 +56,8 @@ class Submission(BaseModel):
     criteria: list[str] | None = Field(default=None, max_length=16)
     policy: dict | None = None
     execution_backend: Literal["appcontainer", "native-cli"] | None = None
+    invocation_ceiling: int | None = Field(default=None, strict=True, ge=1, le=1000000)
+    discuss_first: StrictBool = False
 
 
 class Authorization(BaseModel):
@@ -70,6 +73,13 @@ class ContinuationAuthorization(TaskAuthorization):
     cycle: int = Field(strict=True, ge=2, le=26)
     extra_invocations: int = Field(strict=True, ge=0, le=26)
     invocation_limit: int = Field(strict=True, ge=4, le=26)
+
+
+class CollaborationAuthorization(Authorization):
+    turn: Literal["implement", "review", "diagnose", "discuss_codex", "discuss_antigravity", "stop"]
+    ordinal: int = Field(strict=True, ge=1)
+    instruction: str | None = Field(default=None, max_length=2000)
+    invocation_ceiling: int | None = Field(default=None, strict=True, ge=1, le=1000000)
 
 
 def access_key(root):
@@ -275,6 +285,8 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
             raise HTTPException(403, "Explicit owner authorization is required.")
         if body.execution_backend is not None and body.mode != "autonomous":
             raise HTTPException(400, "Execution backend selection applies to AUTONOMOUS.")
+        if body.mode != "collaborate" and (body.invocation_ceiling is not None or body.discuss_first):
+            raise HTTPException(400, "Collaboration options apply to COLLABORATE.")
         if body.mode == "autonomous" and not body.dry_run:
             require_autonomous_isolation(body.execution_backend or DEFAULT_BACKEND)
         return manager.start(projects.prepare(data))
@@ -299,7 +311,10 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
         if state and state["mode"] == "assisted" and not state["dry_run"] and state["status"] not in ACTIVE and details.get("session"):
             folder = history.locate(run_id)
             continuation = continuation_offer(details["session"], lambda name: history.optional(folder, name, None))
-        return details | {"state": state, "can_repair_plan": repairable, "continuation": continuation}
+        collaboration = (collaboration_offer(details.get("session") or {}) if state and state["mode"] == "collaborate"
+                         and not state["dry_run"] and state["status"] not in ACTIVE else None)
+        return details | {"state": state, "can_repair_plan": repairable, "continuation": continuation,
+                          "collaboration_offer": collaboration}
 
     @app.get("/api/runs/{run_id}/artifacts/{name}")
     def run_artifact(run_id: str, name: str):
@@ -332,6 +347,12 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
         if not body.authorized:
             raise HTTPException(403, "Explicit owner authorization is required to continue a revision.")
         return manager.authorize_assisted_step(run_id, continuation=body.model_dump(exclude={"authorized"}))
+
+    @app.post("/api/runs/{run_id}/collaboration/authorize", status_code=202)
+    def authorize_collaboration(run_id: str, body: CollaborationAuthorization):
+        if not body.authorized:
+            raise HTTPException(403, "Explicit owner authorization is required for this collaboration step.")
+        return manager.authorize_collaboration_step(run_id, body.model_dump(exclude={"authorized"}))
 
     @app.get("/api/runs/{run_id}/events")
     async def stream_events(run_id: str, request: Request):
