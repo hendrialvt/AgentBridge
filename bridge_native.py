@@ -17,12 +17,14 @@ def native_readiness():
     return {
         "available": False,
         "code": "native_cli_unapproved",
-        "message": "Native CLI is available for dry runs only. Live execution requires owner acceptance "
-                   "of the desktop-account risks and verified provider permissions and process cleanup.",
+        "message": "Native CLI is available for dry runs only. The Codex read-only sandbox probe allowed "
+                   "synthetic profile reads, and detached descendant cleanup failed. Antigravity tool protections "
+                   "remain unverified. A verified policy requires separate owner acceptance.",
         "checks": {
             "codex": "Desktop sign-in unverified for this backend",
             "antigravity": "Desktop sign-in unverified for this backend",
-            "isolation": "Native tool protections pending verification",
+            "isolation": "Read-only Codex shell could read a synthetic profile marker; Antigravity tools unverified",
+            "cleanup": "Detached grandchild survived timeout and cancellation in the local transport probe",
             "snapshots": "Host validation of disposable snapshots",
             "verification": "Existing credential-free AppContainer verifier",
         },
@@ -49,7 +51,7 @@ class NativeCLIBackend:
     def discover_models(self, config, root):
         self.require_ready()
         with TemporaryDirectory(prefix="AgentBridgeCatalog-") as folder:
-            return discover_models(config, Path(folder))
+            return discover_models(config, Path(folder), output_limit=MAX_STREAM)
 
     def call(self, provider, adapter, prompt, engineering):
         self.require_ready()
@@ -78,11 +80,7 @@ class NativeCLIBackend:
                     shutil.copyfile(schema, root / "schema.json")
                     command[schema_index] = str(root / "schema.json")
                     command[2:2] = ["--skip-git-repo-check", "-c", 'windows.sandbox="mxc"']
-                result, stdout, stderr = run_process(command, cwd, timeout, stdin, env=env)
-                if len(stdout) > MAX_STREAM or len(stderr) > MAX_STREAM:
-                    if not result.error:
-                        result.fail("execution_failed", "The native CLI output exceeded its accepted size.")
-                    return result, b"", b""
+                result, stdout, stderr = run_process(command, cwd, timeout, stdin, env=env, output_limit=MAX_STREAM)
                 if writes and stderr.strip() and result.exit_code == 0 and not result.error:
                     result.fail("execution_failed", "Antigravity reported diagnostics during a headless run. "
                                 "Its snapshot was not accepted.")

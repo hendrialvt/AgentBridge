@@ -11,9 +11,10 @@ MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,119}")
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 
 
-def discover_models(config, root):
+def discover_models(config, root, *, output_limit=None):
     def query(executable, *args):
-        result, stdout, _ = run_process([executable, *args], root, min(30, config.timeout_seconds))
+        result, stdout, _ = run_process([executable, *args], root, min(30, config.timeout_seconds),
+                                        output_limit=output_limit)
         require(not result.error and result.exit_code == 0, "model_catalog_failed",
                 "The installed CLI did not return its model catalog.")
         try:

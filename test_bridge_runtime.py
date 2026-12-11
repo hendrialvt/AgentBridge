@@ -14,11 +14,11 @@ from uuid import uuid4
 
 from agentbridge import ROOT, History, resolve_config
 from bridge_adapters import AntigravityAdapter, CANCEL_REQUESTED, Response, run_process
-from bridge_autonomous import AutonomousSession, prepare_autonomous
+from bridge_autonomous import AutonomousSession, next_task, prepare_autonomous
 from bridge_backend import select_backend, validate_execution
 from bridge_native import NativeCLIBackend
 from bridge_projects import EngineeringRun, Git, Project, ProjectError, find_git
-from bridge_runtime import AppContainerBackend, execute_isolated, isolated_checkout
+from bridge_runtime import AppContainerBackend, MAX_STREAM, execute_isolated, isolated_checkout
 from bridge_snapshots import collect, manifest, snapshot_path, unique_names
 from isolation_auth import auth_profile, provider_home
 from isolation_probe import Windows, icacls, isolated_environment, stage_runtime
@@ -118,6 +118,41 @@ class NativeFixture(NativeCLIBackend):
         return CATALOG
 
 
+class BoundedTransportTests(unittest.TestCase):
+    def test_accepts_exact_stream_limits_and_delivers_stdin(self):
+        with TemporaryDirectory() as folder:
+            result, stdout, stderr = run_process(
+                [sys.executable, "-c", "import sys; data=sys.stdin.buffer.read(); "
+                 "sys.stdout.buffer.write(data); sys.stderr.buffer.write(data)"],
+                folder, 10, b"x" * 65536, output_limit=65536)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(stdout, b"x" * 65536)
+        self.assertEqual(stderr, stdout)
+
+    def test_stops_on_either_stream_limit_while_process_is_running(self):
+        with TemporaryDirectory() as folder:
+            for stream in ("stdout", "stderr"):
+                with self.subTest(stream=stream):
+                    result, stdout, stderr = run_process(
+                        [sys.executable, "-c", "import sys,time; stream=getattr(sys,sys.argv[1]).buffer; "
+                         "stream.write(b'x'*65537); stream.flush(); time.sleep(30)", stream],
+                        folder, 10, output_limit=65536)
+                    self.assertEqual(result.error["kind"], "execution_failed")
+                    self.assertIn("exceeded", result.error["message"])
+                    self.assertIsNotNone(result.exit_code)
+                    self.assertEqual((stdout, stderr), (b"", b""))
+
+    def test_timeout_stops_running_process(self):
+        with TemporaryDirectory() as folder:
+            result, stdout, stderr = run_process(
+                [sys.executable, "-c", "import time; print('partial',flush=True); time.sleep(30)"],
+                folder, 1, output_limit=65536)
+        self.assertEqual(result.error["kind"], "timeout")
+        self.assertIsNotNone(result.exit_code)
+        self.assertEqual((stdout, stderr), (b"", b""))
+
+
 @unittest.skipUnless(os.name == "nt", "requires Windows AppContainer")
 class WindowsRuntimeTests(unittest.TestCase):
     def fixture(self):
@@ -196,13 +231,15 @@ class WindowsRuntimeTests(unittest.TestCase):
         pinned = git.text(target, "rev-parse", "HEAD")
         roles = []
 
-        def fixture(command, cwd, timeout, stdin, env):
+        def fixture(command, cwd, timeout, stdin, env, *, output_limit):
             entry = json.loads((history.path / "session.json").read_text(encoding="utf-8"))["calls"][-1]
             self.assertEqual(entry["status"], "started")
             roles.append(entry["role"])
             self.assertFalse((cwd / ".git").exists())
             self.assertFalse(cwd.is_relative_to(engineering.root))
             self.assertFalse(cwd.is_relative_to(history.path))
+            self.assertEqual(output_limit, MAX_STREAM)
+            script = "import sys; from pathlib import Path; "
             if entry["provider"] == "antigravity":
                 self.assertIn("--sandbox", command)
                 self.assertIn("accept-edits", command)
@@ -211,10 +248,9 @@ class WindowsRuntimeTests(unittest.TestCase):
                 self.assertEqual(settings["toolPermission"], "proceed-in-sandbox")
                 self.assertNotIn("allow", settings["permissions"])
                 if entry["task"] == "update":
-                    (cwd / "nested/change.txt").write_text("updated\n")
-                    (cwd / "nested/remove.txt").unlink()
+                    script += "Path('nested/change.txt').write_text('updated\\n'); Path('nested/remove.txt').unlink(); "
                 else:
-                    (cwd / "nested/add.txt").write_text("updated\n")
+                    script += "Path('nested/add.txt').write_text('updated\\n'); "
                 output = json.dumps({"status": "SUCCESS", "response": "Native fixture edits."})
             else:
                 self.assertIn("read-only", command)
@@ -235,24 +271,38 @@ class WindowsRuntimeTests(unittest.TestCase):
                     {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(value)}},
                     {"type": "turn.completed"},
                 ]))
-            return Response(exit_code=0), output.encode(), b""
+            return run_process([sys.executable, "-c", script + "sys.stdout.buffer.write(sys.stdin.buffer.read())"],
+                               cwd, 10, output.encode(), env, output_limit=output_limit)
+
+        def pause_after_checkpoint(tasks, states):
+            if len(roles) == 3 and states["update"] == "completed":
+                raise KeyboardInterrupt
+            return next_task(tasks, states)
 
         with patch("bridge_native.run_process", side_effect=fixture), redirect_stdout(io.StringIO()):
             session = AutonomousSession(root, engineering, config, "Update the fixture", criteria, policy,
                                         runtime=NativeFixture())
-            result = session.run()
+            with patch("bridge_autonomous.next_task", side_effect=pause_after_checkpoint):
+                paused = session.run()
+            self.assertEqual(paused["error"]["kind"], "cancelled")
+            self.assertEqual(paused["remaining_invocations"], 3)
+            first_checkpoint, = session.state["checkpoints"]
+            other = AutonomousSession(root, engineering, config, "Update the fixture", criteria, policy,
+                                      runtime=FixtureRuntime(self, {}))
+            with self.assertRaises(ProjectError) as error:
+                other.run(resume=True)
+            self.assertEqual(error.exception.kind, "resume_policy")
+            session = AutonomousSession(root, engineering, config, "Update the fixture", criteria, policy,
+                                        runtime=NativeFixture())
+            result = session.run(resume=True)
         self.assertEqual(result["outcome"], "objective_completed", result)
         self.assertEqual(result["remaining_invocations"], 0)
         self.assertEqual(result["execution"], {"backend": "native-cli", "policy": "native-cli-v1"})
         self.assertEqual(roles, ["manager", "engineer", "reviewer", "engineer", "reviewer", "manager"])
         self.assertEqual(len(session.state["checkpoints"]), 2)
+        self.assertEqual(session.state["checkpoints"][0], first_checkpoint)
         self.assertEqual(git.text(target, "rev-parse", "HEAD"), pinned)
         self.assertTrue(git.clean(target))
-        other = AutonomousSession(root, engineering, config, "Update the fixture", criteria, policy,
-                                  runtime=FixtureRuntime(self, {}))
-        with self.assertRaises(ProjectError) as error:
-            other.run(resume=True)
-        self.assertEqual(error.exception.kind, "resume_policy")
 
     def test_native_cancel_and_untrusted_replies_do_not_import_edits(self):
         _, _, _, _, engineering = self.fixture()
@@ -264,12 +314,12 @@ class WindowsRuntimeTests(unittest.TestCase):
             adapter = AntigravityAdapter(config, engineering.cwd, implement=True)
             ready_file = None
 
-            def cancel_process(command, cwd, timeout, stdin, env):
+            def cancel_process(command, cwd, timeout, stdin, env, *, output_limit):
                 nonlocal ready_file
                 ready_file = cwd / "started"
                 text = ("from pathlib import Path; import time; Path('nested/change.txt').write_text('changed'); "
                         "Path('started').touch(); time.sleep(20)")
-                return run_process([sys.executable, "-c", text], cwd, 10, env=env)
+                return run_process([sys.executable, "-c", text], cwd, 10, env=env, output_limit=output_limit)
 
             token = CANCEL_REQUESTED.set(lambda: ready_file is not None and ready_file.exists())
             try:
@@ -281,7 +331,7 @@ class WindowsRuntimeTests(unittest.TestCase):
 
             for output, diagnostics, expected in ((b"malformed", b"", "malformed_output"),
                                                    (success, b"outside permission required", "execution_failed")):
-                def conflicting_reply(command, cwd, timeout, stdin, env):
+                def conflicting_reply(command, cwd, timeout, stdin, env, *, output_limit):
                     (cwd / "nested/change.txt").write_text("changed")
                     return Response(exit_code=0), output, diagnostics
 
@@ -290,7 +340,18 @@ class WindowsRuntimeTests(unittest.TestCase):
                 self.assertEqual(result.error["kind"], expected)
             self.assertEqual((engineering.root / "nested/change.txt").read_text(), "before\n")
 
-            def outside_edit(command, cwd, timeout, stdin, env):
+            def oversized_reply(command, cwd, timeout, stdin, env, *, output_limit):
+                script = ("import sys; from pathlib import Path; Path('nested/change.txt').write_text('changed'); "
+                          "print('x'*int(sys.argv[1]))")
+                return run_process([sys.executable, "-c", script, str(output_limit)], cwd, 10,
+                                   env=env, output_limit=output_limit)
+
+            with patch("bridge_native.run_process", side_effect=oversized_reply):
+                result = runtime.call("antigravity", adapter, "Fixture", engineering)
+            self.assertIn("exceeded", result.error["message"])
+            self.assertEqual((engineering.root / "nested/change.txt").read_text(), "before\n")
+
+            def outside_edit(command, cwd, timeout, stdin, env, *, output_limit):
                 (cwd / "verify.py").write_text("modified verifier")
                 return Response(exit_code=0), success, b""
 

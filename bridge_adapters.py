@@ -7,7 +7,8 @@ import re
 import subprocess
 from dataclasses import dataclass, field
 from contextvars import ContextVar
-from time import monotonic
+from tempfile import TemporaryFile
+from time import monotonic, sleep
 
 
 TOKEN_FIELDS = (
@@ -62,7 +63,7 @@ def failure_kind(diagnostic):
     return "execution_failed"
 
 
-def stop_process(process):
+def terminate_process(process):
     """Attempt to stop the Windows process tree, with a direct-child fallback."""
     if os.name == "nt":
         taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/taskkill.exe"
@@ -79,6 +80,10 @@ def stop_process(process):
             process.kill()
         except OSError:
             pass
+
+
+def stop_process(process):
+    terminate_process(process)
     try:
         return process.communicate(timeout=5)
     except subprocess.TimeoutExpired as exc:
@@ -96,22 +101,66 @@ def child_env():
     }
 
 
-def run_process(command, cwd, timeout, stdin=None, env=None):
+class OutputLimitExceeded(Exception):
+    pass
+
+
+def collect_bounded(process, deadline, cancellation, limit):
+    streams = {process.stdout.fileno(): bytearray(), process.stderr.fileno(): bytearray()}
+    active = list(streams)
+    for fd in active:
+        os.set_blocking(fd, False)
+    while active or process.poll() is None:
+        if cancellation is not None and cancellation():
+            raise KeyboardInterrupt
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, 0)
+        progress = False
+        for fd in active[:]:
+            buffer = streams[fd]
+            allowance = limit - len(buffer)
+            try:
+                chunk = os.read(fd, min(65536, allowance + 1))
+            except BlockingIOError:
+                continue
+            if len(chunk) > allowance:
+                raise OutputLimitExceeded
+            if chunk:
+                buffer.extend(chunk)
+                progress = True
+            else:
+                active.remove(fd)
+        if not progress and (active or process.poll() is None):
+            sleep(min(0.02, remaining))
+    return tuple(bytes(buffer) for buffer in streams.values())
+
+
+def run_process(command, cwd, timeout, stdin=None, env=None, *, output_limit=None):
     result = Response()
     started = monotonic()
     process = None
+    input_file = None
     stdout = stderr = b""
     cancellation = CANCEL_REQUESTED.get()
     try:
         if cancellation is not None and cancellation():
             raise KeyboardInterrupt
+        input_stream = subprocess.PIPE if stdin is not None else subprocess.DEVNULL
+        if output_limit is not None and stdin is not None:
+            input_file = TemporaryFile(dir=env.get("TEMP") if env is not None else None)
+            input_file.write(stdin)
+            input_file.seek(0)
+            input_stream = input_file
         process = subprocess.Popen(
             command, cwd=cwd, env=child_env() if env is None else env, shell=False,
-            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdin=input_stream,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
-        if cancellation is None:
+        if output_limit is not None:
+            stdout, stderr = collect_bounded(process, started + timeout, cancellation, output_limit)
+        elif cancellation is None:
             stdout, stderr = process.communicate(stdin, timeout=timeout)
         else:
             deadline = started + timeout
@@ -127,22 +176,30 @@ def run_process(command, cwd, timeout, stdin=None, env=None):
                     stdin = None
     except subprocess.TimeoutExpired:
         result.fail("timeout", f"The process exceeded its {timeout:g}-second timeout.")
-        stdout, stderr = stop_process(process)
     except KeyboardInterrupt:
         result.fail("cancelled", "The owner cancelled the request.")
-        if process is not None:
-            stdout, stderr = stop_process(process)
+    except OutputLimitExceeded:
+        result.fail("execution_failed", "The CLI output exceeded its accepted size.")
     except (OSError, ValueError):
         result.fail("execution_failed", "The process could not be started or its pipes failed.")
-        if process is not None:
-            stdout, stderr = stop_process(process)
     finally:
-        result.duration_seconds = round(monotonic() - started, 3)
         if process is not None:
+            if result.error:
+                if output_limit is None:
+                    stdout, stderr = stop_process(process)
+                elif process.poll() is None:
+                    terminate_process(process)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        result.fail("execution_failed", "Process termination could not be confirmed.")
             result.exit_code = process.poll()
             for pipe in (process.stdin, process.stdout, process.stderr):
                 if pipe is not None:
                     pipe.close()
+        if input_file is not None:
+            input_file.close()
+        result.duration_seconds = round(monotonic() - started, 3)
 
     return result, stdout, stderr
 

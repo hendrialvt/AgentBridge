@@ -245,8 +245,9 @@ class DiscoveryTests(unittest.TestCase):
             (Response(exit_code=0), b"Fetching models...\ngemini-4-hydrogen-low\tHydrogen Low\r\n", b""),
             (Response(exit_code=0), json.dumps({"models": [model]}).encode(), b""),
         ]) as runner:
-            result = discover_models(config, ROOT)
+            result = discover_models(config, ROOT, output_limit=65536)
         self.assertEqual(result["codex"][0]["efforts"], ["medium"])
         self.assertEqual(result["antigravity"][0]["name"], "Hydrogen Low")
         self.assertEqual(runner.call_args_list[0].args[0][1:], ["models"])
         self.assertEqual(runner.call_args_list[1].args[0][1:], ["debug", "models", "--bundled"])
+        self.assertEqual([call.kwargs["output_limit"] for call in runner.call_args_list], [65536, 65536])
