@@ -281,11 +281,20 @@ class RunHistory:
                 number, started = pending.pop(provider, (event.get("ordinal", ordinal), {}))
                 artifact = self.optional(folder, f"{number:02d}-{provider}.json", {})
                 error = artifact.get("error") or event.get("error")
+                unvalidated = None
+                if error and error.get("kind") == "invalid_team_message":
+                    try:
+                        rejected = json.loads(artifact.get("text"))
+                        if isinstance(rejected, dict) and isinstance(rejected.get("summary"), str):
+                            unvalidated = rejected["summary"][:3000]
+                    except (TypeError, ValueError, RecursionError):
+                        pass
                 records.append({
                     "id": f"agent-{number}", "participant": "manager" if event.get("role") == "manager" else provider,
                     "time": event.get("time"), "role": event.get("role"), "task": event.get("task"),
                     "cycle": event.get("cycle"), "model": event.get("model") or summary["config"].get(f"{provider}_model"),
                     "text": None if error else event.get("summary", artifact.get("text")),
+                    **({"unvalidated_text": unvalidated} if unvalidated else {}),
                     "error": error, "duration_seconds": event.get("duration_seconds"),
                     "exit_code": artifact.get("exit_code", event.get("exit_code")),
                     "usage": artifact.get("usage", event.get("usage")), "prompt_bytes": event.get("prompt_bytes"),

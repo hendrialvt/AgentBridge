@@ -13,10 +13,11 @@ from fastapi.testclient import TestClient
 from agentbridge import History, ROOT, REVIEW_PROFILES, validate_review
 from bridge_adapters import AntigravityAdapter, CANCEL_REQUESTED, CodexAdapter, Response, run_process
 from bridge_assisted import can_repair_plan, continuation_offer
+from bridge_discussion import TeamDiscussion
 from bridge_plan import review_selection
 from bridge_autonomous import Policy, eligible_task, validate_plan
 from bridge_lock import Lease
-from bridge_projects import Git, Project, find_git
+from bridge_projects import Git, Project, ProjectError, find_git
 from control_center.execution import ExecutionManager, job_path, run_worker
 from control_center.server import create_app
 from control_center.storage import read_json, write_json
@@ -29,8 +30,8 @@ REAL_ANTIGRAVITY_RUN = AntigravityAdapter.run
 REAL_CODEX_RUN = CodexAdapter.run
 
 
-def team_message(intent, summary, *, basis=0, goal="consensus", questions=(), differences=()):
-    return {"intent": intent, "summary": summary, "basis": basis, "goal": goal,
+def team_message(intent, summary, *, goal="consensus", questions=(), differences=()):
+    return {"intent": intent, "summary": summary, "goal": goal,
             "open_questions": list(questions), "differences": list(differences)}
 
 
@@ -287,12 +288,12 @@ class ControlCenterTests(unittest.TestCase):
                 self.assertIn("shell_tool", argv)
                 self.assertNotIn("--skip-git-repo-check", argv)
                 prompt = stdin.decode("utf-8")
-                if '"current_basis"' in prompt:
+                if '"current_proposal"' in prompt:
                     schema_path = Path(argv[argv.index("--output-schema") + 1])
                     schema = read_json(schema_path)
                     self.assertIn("open_questions", schema["required"])
                     self.assertNotIn("verdict", schema["properties"])
-                    answer = json.dumps(team_message("agree", "Support the design.", basis=1))
+                    answer = json.dumps(team_message("agree", "Support the design."))
                 else:
                     self.assertEqual([path.name for path in cwd.iterdir()], [".git"])
                     self.assertNotIn("--output-schema", argv)
@@ -309,7 +310,7 @@ class ControlCenterTests(unittest.TestCase):
                 self.assertNotIn("--conversation", argv)
                 prompt = argv[-1]
                 answer = (json.dumps(team_message("propose", "Use a local queue."))
-                          if '"current_basis"' in prompt else "Antigravity advice")
+                          if '"current_proposal"' in prompt else "Antigravity advice")
                 output = json.dumps({"status": "SUCCESS", "response": answer})
                 calls.append("antigravity")
             self.assertIn("Do not use tools", prompt)
@@ -377,7 +378,7 @@ class ControlCenterTests(unittest.TestCase):
             else:
                 self.assertIn("--output-schema", argv)
                 schema = read_json(Path(argv[argv.index("--output-schema") + 1]))
-                self.assertIn("basis", schema["required"])
+                self.assertNotIn("basis", schema["properties"])
                 self.assertNotIn("verdict", schema["required"])
                 self.assertIn("read-only", argv)
                 prompt = stdin.decode()
@@ -385,7 +386,7 @@ class ControlCenterTests(unittest.TestCase):
             self.assertIn('"example":', prompt)
             if isinstance(message, Response):
                 return message, b"", b""
-            text = json.dumps(message)
+            text = message if isinstance(message, str) else json.dumps(message)
             if provider == "antigravity":
                 out = json.dumps({"status": "SUCCESS", "response": text, "usage": {"input_tokens": 5}})
             else:
@@ -402,10 +403,10 @@ class ControlCenterTests(unittest.TestCase):
         messages = [
             ("antigravity", team_message("propose", "Keep one Markdown file per project.")),
             ("codex", team_message("propose", "Split the files and add a shared SQLite decision index.")),
-            ("antigravity", team_message("respond", "I support separate files only.", basis=2,
+            ("antigravity", team_message("respond", "I support separate files only.",
                                          differences=["SQLite would complicate offline merges."])),
             ("codex", team_message("propose", "Use separate Markdown files and a generated, disposable text index.")),
-            ("antigravity", team_message("agree", "I support the revised files and index.", basis=4)),
+            ("antigravity", team_message("agree", "I support the revised files and index.")),
         ]
         with self.team_transport(*messages) as transport:
             run_id = self.start_team(team_goal="consensus")
@@ -462,11 +463,84 @@ class ControlCenterTests(unittest.TestCase):
         self.assertEqual(len(result["team"]["agreements"]), 1)
         self.assertIn("Antigravity prefers inline text", result["team"]["conclusion"]["differences"][0])
 
+    def test_team_live_rejection_keeps_all_four_calls_and_unvalidated_response(self):
+        self.sign_in()
+        fixture = read_json(ROOT / "test_fixtures/team-proposal-rejection.json")
+        replies = []
+        for record in fixture[:3]:
+            body = json.loads(record["text"])
+            body.pop("basis")
+            replies.append((record["provider"], body))
+        replies.append(("codex", fixture[3]["text"]))
+        with self.team_transport(*replies) as transport:
+            run_id = self.start_team(team_goal="consensus")
+            endpoint = "/api/runs/" + run_id
+            run_worker(self.root, run_id)
+            for _ in range(2):
+                detail = self.client.get(endpoint).json()
+                self.assertTrue(detail["can_team_step"])
+                approved = self.client.post(endpoint + "/team/authorize", headers=MUTATION, json={
+                    "action": "continue", "authorized": True, "revision": detail["team"]["revision"],
+                })
+                self.assertEqual(approved.status_code, 202, approved.text)
+                run_worker(self.root, run_id)
+            result = self.client.get(endpoint).json()
+        self.assertEqual(transport.call_count, 4)
+        self.assertEqual(result["result"]["invocations"], 4)
+        self.assertEqual(result["team"]["agreements"], ["antigravity"])
+        self.assertEqual(result["team"]["proposal"]["id"], 2)
+        self.assertIsNone(result["team"]["conclusion"])
+        self.assertFalse(result["can_team_step"])
+        artifact = self.client.get(endpoint + "/artifacts/04-codex.json").json()
+        self.assertEqual(artifact["exit_code"], 0)
+        self.assertEqual(artifact["text"], fixture[3]["text"])
+        diagnostic = artifact["diagnostics"]["protocol"]
+        self.assertEqual(json.loads(diagnostic["expected"])["proposal_at_dispatch"], 2)
+        self.assertEqual(json.loads(diagnostic["received"])["basis"], 2)
+        last = next(item for item in result["conversation"] if item["id"] == "agent-4")
+        self.assertIsNone(last["text"])
+        self.assertIn("We reached consensus", last["unvalidated_text"])
+
+    def test_team_own_complete_proposal_and_full_agreement_avoid_fourth_call(self):
+        self.sign_in()
+        fixture = read_json(ROOT / "test_fixtures/team-proposal-rejection.json")
+        replies = []
+        for record in fixture[:3]:
+            body = json.loads(record["text"])
+            body.pop("basis")
+            replies.append((record["provider"], body))
+        # This version treats the change relative to proposal one as resolved in proposal two.
+        replies[1][1]["differences"] = []
+        with self.team_transport(*replies) as transport:
+            run_id = self.start_team(team_goal="consensus")
+            endpoint = "/api/runs/" + run_id
+            run_worker(self.root, run_id)
+            detail = self.client.get(endpoint).json()
+            self.assertEqual(detail["team"]["agreements"], ["codex"])
+            self.assertEqual(self.client.post(endpoint + "/team/authorize", headers=MUTATION, json={
+                "action": "continue", "authorized": True, "revision": detail["team"]["revision"],
+            }).status_code, 202)
+            run_worker(self.root, run_id)
+            result = self.client.get(endpoint).json()
+        self.assertEqual(transport.call_count, 3)
+        self.assertEqual(result["result"]["outcome"], "discussion_concluded")
+        self.assertEqual(result["team"]["proposal"]["id"], 2)
+
+    def test_team_agreement_rejects_changed_controller_snapshot(self):
+        history = History(self.root / "runs")
+        team = TeamDiscussion(history, "Discuss a Markdown design.", {"goal": "consensus", "invocation_ceiling": None}, None)
+        team.state["proposal"] = {"id": 1, "summary": "Initial proposal", "author": "antigravity"}
+        team.reserve("codex", team.snapshot())
+        team.state["proposal"] = {"id": 2, "summary": "Material revision", "author": "antigravity"}
+        with self.assertRaisesRegex(ProjectError, "stale discussion snapshot"):
+            team.validate(json.dumps(team_message("agree", "I support the version I read.")))
+        self.assertFalse(team.state["agreements"])
+
     def test_team_can_accept_an_already_complete_deliverable(self):
         summary = "Markdown favors portability. SQLite favors querying."
         with self.team_transport(
             ("antigravity", team_message("conclude", summary, goal="deliverable")),
-            ("codex", team_message("agree", "This comparison answers the question.", goal="deliverable", basis=1)),
+            ("codex", team_message("agree", "This comparison answers the question.", goal="deliverable")),
         ) as transport:
             self.sign_in()
             run_id = self.start_team(team_goal="deliverable")
@@ -534,7 +608,7 @@ class ControlCenterTests(unittest.TestCase):
         self.sign_in()
         failed = Response(exit_code=1)
         failed.fail("timeout", "The fixture timed out.")
-        for bad, expected in ((team_message("agree", "Looks good", basis=9), "invalid_team_message"), (failed, "timeout")):
+        for bad, expected in ((team_message("conclude", "Looks good"), "invalid_team_message"), (failed, "timeout")):
             with self.subTest(expected=expected), self.team_transport(
                 ("antigravity", team_message("propose", "Organize memory by project.")), ("codex", bad)
             ) as transport:

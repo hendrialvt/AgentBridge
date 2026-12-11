@@ -83,6 +83,8 @@ export type Session = {
 }
 export type Message = Partial<RecordedEvent> & {
   id: string; participant: 'owner' | 'controller' | 'manager' | Agent; text?: string | null; time?: string | null
+  unvalidated_text?: string
+  error?: { kind?: string; message: string } | null
   reported_session_usage?: Counts | null
 }
 export type Run = {

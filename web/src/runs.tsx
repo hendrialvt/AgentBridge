@@ -122,7 +122,8 @@ type Finding = { severity: string; blocking: boolean; blocking_basis?: string; d
 type Review = { verdict: string; summary: string; findings: Finding[] }
 type Verification = { argv: string[]; cwd: string; exit_code: number | null; duration_seconds: number; stdout: string; stderr: string; error?: { message: string } }
 type AgentRecord = { text?: string | null; error?: { kind?: string; message: string }; exit_code?: number | null; duration_seconds?: number; usage?: Counts;
-  diagnostics?: { cwd: string; argv: string[]; stdout: string; stderr: string; truncated: boolean } }
+  diagnostics?: { cwd?: string; argv?: string[]; stdout?: string; stderr?: string; truncated?: boolean
+    protocol?: { expected: string; received: string } } }
 type Change = { path: string; kinds: string[]; allowed: boolean }
 
 function Artifact({ id, name }: { id: string; name: string }) {
@@ -176,13 +177,18 @@ function Artifact({ id, name }: { id: string; name: string }) {
   }
   const agent = data as AgentRecord
   return <div className="artifact-body stack">
-    <p className="muted">{agent.error ? 'Invocation failed' : 'Agent response'} · Exit code {agent.exit_code ?? 'unknown'} · {agent.duration_seconds ?? 'Unknown'} s</p>
+    <p className="muted">{agent.error?.kind === 'invalid_team_message' ? 'Response rejected by the discussion protocol'
+      : agent.error ? 'Invocation failed' : 'Agent response'} · Exit code {agent.exit_code ?? 'unknown'} · {agent.duration_seconds ?? 'Unknown'} s</p>
     {agent.error && <ErrorText>{agent.error.message}</ErrorText>}
     {!agent.error && agent.text ? <p className="agent-copy">{agent.text}</p> : <p className="muted">No final response recorded.</p>}
     {agent.text && agent.error?.kind === 'invalid_team_message' && <details><summary>Rejected control response</summary>
       <pre className="log-block">{agent.text}</pre></details>}
     <TokenList usage={agent.usage} />
-    {agent.diagnostics && <details>
+    {agent.diagnostics?.protocol && <details><summary>Discussion protocol diagnostics</summary>
+      <p>Expected controls and controller snapshot</p><pre className="log-block">{agent.diagnostics.protocol.expected}</pre>
+      <p>Received controls</p><pre className="log-block">{agent.diagnostics.protocol.received}</pre>
+    </details>}
+    {agent.diagnostics?.argv && <details>
       <summary>Sanitized CLI diagnostics</summary>
       <p>Working directory</p><pre className="log-block">{agent.diagnostics.cwd}</pre>
       <p>Command arguments</p><pre className="log-block">{JSON.stringify(agent.diagnostics.argv, null, 2)}</pre>
@@ -271,13 +277,16 @@ function Conversation({ messages, running, embedded }: { messages: Message[]; ru
         message.cycle ? 'Cycle ' + message.cycle : null, message.duration_seconds != null ? message.duration_seconds + ' s' : null]
         .filter(Boolean).join(' · ')
       return <li key={message.id} className={'conversation-item participant-' + message.participant}>
-        <header><strong>{participants[message.participant]}{message.error && !controller ? ' invocation failed' : ''}</strong>{message.model && <code>{message.model}</code>}
+        <header><strong>{participants[message.participant]}{message.error?.kind === 'invalid_team_message' ? ' response rejected'
+          : message.error && !controller ? ' invocation failed' : ''}</strong>{message.model && <code>{message.model}</code>}
           {message.role && message.role !== 'manager' && <span>{message.role}</span>}<time>{displayTime(message.time)}</time></header>
         {controller && <p>{label}</p>}{note && <p className="muted">{note}</p>}
         {text && !message.error && <SafeMessage text={text} />}
         {findings?.length ? <ul className="criteria-list">{findings.map((finding, index) =>
           <li key={index}><strong>{finding.blocking ? 'Blocking' : 'Advisory'}</strong> · {finding.description}</li>)}</ul> : null}
         {message.error && <p className="warning-text">{message.error.message}</p>}
+        {message.unvalidated_text && <details><summary>Unvalidated engineering response</summary>
+          <SafeMessage text={message.unvalidated_text} /></details>}
         {message.usage && <details><summary>Provider-reported tokens</summary><TokenList usage={message.usage} /></details>}
         {message.reported_session_usage && <details><summary>Provider reading for resumed conversation</summary>
           <TokenList usage={message.reported_session_usage} /></details>}

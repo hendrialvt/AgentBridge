@@ -362,6 +362,8 @@ def workflow(task, config, history, dry_run=False, engineering=None, review_prof
                 message = validate(response.text)
             except ProjectError as error:
                 response.error = error.details
+                if team:
+                    response.diagnostics = {"protocol": team.diagnostics(response.text)}
         usage[agent].append(response.usage)
         history.write(f"{invocations:02d}-{agent}.json", asdict(response))
         history.event(
@@ -372,7 +374,7 @@ def workflow(task, config, history, dry_run=False, engineering=None, review_prof
         history.show(f"[{agent}] {response.duration_seconds:g}s. Usage: {describe_usage(response.usage)}")
         return (response, message) if validate else response
 
-    def run_discussion_partner(provider, prompt, schema=None):
+    def run_discussion_partner(provider, prompt, schema=None, snapshot=None):
         with TemporaryDirectory(prefix="agentbridge-discussion-") as folder:
             cwd = Path(folder)
             if provider == "antigravity":
@@ -392,7 +394,7 @@ def workflow(task, config, history, dry_run=False, engineering=None, review_prof
             if CANCEL_REQUESTED.get() and CANCEL_REQUESTED.get()():
                 raise KeyboardInterrupt
             if team:
-                team.reserve(provider)
+                team.reserve(provider, snapshot)
             return call(provider, adapter, prompt, 1, role="partner", validate=team.validate if team else None)
 
     def studio_discussion():
@@ -409,7 +411,8 @@ def workflow(task, config, history, dry_run=False, engineering=None, review_prof
                 if limit is not None and invocations >= limit:
                     break
                 provider = team.state["next_speaker"]
-                response, message = run_discussion_partner(provider, team.prompt(context), SCHEMA)
+                snapshot = team.snapshot()
+                response, message = run_discussion_partner(provider, team.prompt(context, snapshot), SCHEMA, snapshot)
                 outcome = team.receive(provider, message, response)
                 if outcome:
                     return finish(outcome, response.error)

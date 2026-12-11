@@ -1,4 +1,4 @@
-# AgentBridge Studio v0.7.2
+# AgentBridge Studio v0.7.2.1
 
 AgentBridge Studio is a local conversational engineering workspace for Antigravity and Codex on Windows. AgentBridge is the engine behind discussions, scoped implementation, verification, independent review and local Git checkpoints. The original proof of concept remains in `bridge.ps1`.
 
@@ -25,7 +25,7 @@ Studio opens to **Chat**. Use **New chat** to choose **General** or a registered
 
 The Team options let the owner request a shared conclusion or a deliverable such as separate opinions or a comparison. **Follow the request** lets the first partner interpret the objective in its ordinary turn. If that choice misses the intent, clarify the goal inline before authorizing the next turn. Team exchanges stop at a conclusion, owner question, material blocker, repeated lack of progress, provider or contract failure, the optional invocation allowance, or an owner action. There is no preset discussion round limit.
 
-Each response contains Markdown prose in `summary` with a goal, intent, proposal reference (`basis`), open questions and material differences. The intent can be `propose`, `respond`, `question`, `disagree`, `agree`, `conclude`, `ask_owner` or `blocked`. The raw envelope is available in Technical details. The conversation shows the prose. Codex receives a dedicated discussion schema. Antigravity follows the same prompt contract, and Studio validates both outputs locally.
+Each response contains Markdown prose in `summary` with a goal, intent, open questions and material differences. Studio assigns proposal numbers internally and binds each invocation to the proposal snapshot it received. Use `propose` for a material revision, `agree` for full support of that snapshot without changes, or `conclude` for a non-consensus deliverable. Other intents are `respond`, `question`, `disagree`, `ask_owner` and `blocked`. Explain resolved differences in prose and reserve the issue fields for material issues still open. Codex receives a dedicated discussion schema. Antigravity follows the same prompt contract, and Studio validates both outputs locally. Technical details show the raw envelope and sanitized protocol diagnostics. Rejected prose is labeled unvalidated in the conversation.
 
 A material proposal gets a new number and replaces prior agreement. Its author supports it when no material issues are listed. The other partner must explicitly endorse that exact proposal in full. Partial agreement and ordinary acknowledgements do not count. A non-consensus deliverable can end once both partners contribute and one supplies the requested conclusion with no open completion questions. A partner can also explicitly accept an already complete deliverable. Studio preserves the reported differences. The conclusion comes from those turns and creates no engineering approval or checkpoint.
 
