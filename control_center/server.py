@@ -25,6 +25,7 @@ from bridge_collaborate import collaboration_offer
 from bridge_lock import Lease
 from bridge_models import discover_models
 from bridge_projects import ProjectError, safe_path
+from control_center.conversations import Conversations, discussion_context, route_message
 from control_center.execution import ACTIVE, BusyError, ExecutionManager, execution_readiness, require_autonomous_isolation
 from control_center.storage import Projects, RunHistory, read_json, write_json
 from isolation_auth import authenticate
@@ -82,6 +83,37 @@ class CollaborationAuthorization(Authorization):
     invocation_ceiling: int | None = Field(default=None, strict=True, ge=1, le=1000000)
 
 
+class NewConversation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=100)
+    project: str | None = Field(default=None, max_length=64)
+
+
+class ConversationEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str | None = Field(default=None, min_length=1, max_length=100)
+    archived: StrictBool | None = None
+
+
+class ProjectArchive(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    archived: StrictBool
+
+
+class ConversationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class DiscussionRequest(ConversationRequest):
+    message: str = Field(min_length=1, max_length=6000)
+    recipient: Literal["codex", "antigravity", "team"]
+
+
+class ConversationExecution(ConversationRequest):
+    submission: Submission
+
+
 def access_key(root):
     path = root / ".agentbridge-web" / "access-key"
     safe_path(path)
@@ -96,6 +128,7 @@ def access_key(root):
 
 def create_app(root=ROOT, *, manager=None, frontend=None):
     projects = Projects(root)
+    conversations = Conversations(root)
     history = RunHistory(root)
     manager = ExecutionManager(root) if manager is None else manager
     frontend = ROOT / "web" / "dist" if frontend is None else frontend
@@ -274,9 +307,7 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
     def profiles():
         return REVIEW_PROFILES
 
-    @app.post("/api/runs", status_code=202)
-    def submit(body: Submission):
-        data = body.model_dump()
+    def prepare_submission(body, *, advisory=None):
         if not body.assignment.strip():
             raise HTTPException(400, "Enter an assignment.")
         if body.base_ref is not None and (body.mode != "audit" or not body.base_ref.strip()):
@@ -289,7 +320,71 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
             raise HTTPException(400, "Collaboration options apply to COLLABORATE.")
         if body.mode == "autonomous" and not body.dry_run:
             require_autonomous_isolation(body.execution_backend or DEFAULT_BACKEND)
-        return manager.start(projects.prepare(data))
+        if body.project in conversations.archived_projects():
+            raise ValueError("Restore the project before starting another execution.")
+        return projects.prepare(body.model_dump(), advisory=advisory)
+
+    @app.post("/api/runs", status_code=202)
+    def submit(body: Submission):
+        return manager.start(prepare_submission(body))
+
+    @app.get("/api/conversations")
+    def list_conversations():
+        return conversations.list()
+
+    @app.post("/api/conversations", status_code=201)
+    def new_conversation(body: NewConversation):
+        if body.project is not None and (body.project not in projects.list()
+                                         or body.project in conversations.archived_projects()):
+            raise ValueError("Select an active project or General.")
+        return conversations.create(body.project, body.title)
+
+    @app.get("/api/conversations/{conversation_id}")
+    def get_conversation(conversation_id: str):
+        return conversations.get(conversation_id)
+
+    @app.patch("/api/conversations/{conversation_id}")
+    def update_conversation(conversation_id: str, body: ConversationEdit):
+        return conversations.update(conversation_id, body.title, body.archived)
+
+    @app.get("/api/archived-projects")
+    def archived_projects():
+        return conversations.archived_projects()
+
+    @app.put("/api/archived-projects/{project}")
+    def set_project_archive(project: str, body: ProjectArchive):
+        if project not in projects.list():
+            raise KeyError(project)
+        return conversations.archive_project(project, body.archived)
+
+    @app.post("/api/conversations/{conversation_id}/messages", status_code=202)
+    def send_message(conversation_id: str, body: DiscussionRequest):
+        message, recipient = route_message(body.message, body.recipient)
+        entry = {"kind": "discussion", "text": message, "recipient": recipient}
+
+        def launch(thread, link):
+            project = thread["project"]
+            registered = projects.list().get(project, {})
+            if project is not None and not registered:
+                raise ValueError("The conversation project is no longer registered.")
+            advisory = {"recipient": recipient, "project": project, "context": discussion_context(thread, history),
+                        "project_context": History.redact({"project": project, "instructions": registered.get("instructions", "")[:2000]})}
+            payload = prepare_submission(Submission(assignment=message, mode="discuss", authorized=True), advisory=advisory)
+            manager.start(payload, link=link)
+
+        return conversations.start(conversation_id, body.request_id, entry, entry, launch)
+
+    @app.post("/api/conversations/{conversation_id}/runs", status_code=202)
+    def start_conversation_run(conversation_id: str, body: ConversationExecution):
+        submission = body.submission
+
+        def launch(thread, link):
+            if submission.project != thread["project"]:
+                raise ValueError("The execution must use the conversation's selected project.")
+            manager.start(prepare_submission(submission), link=link)
+
+        entry = {"kind": "execution", "text": submission.assignment, "mode": submission.mode}
+        return conversations.start(conversation_id, body.request_id, submission.model_dump(), entry, launch)
 
     @app.get("/api/runs")
     def list_runs():

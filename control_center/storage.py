@@ -8,7 +8,7 @@ import re
 from threading import RLock
 from uuid import uuid4
 
-from agentbridge import AGENTS, History, resolve_config
+from agentbridge import AGENTS, DISCUSSION_RECIPIENTS, History, resolve_config
 from bridge_adapters import TOKEN_FIELDS
 from bridge_assisted import prepare_assisted
 from bridge_autonomous import ProjectMemory, prepare_autonomous
@@ -113,7 +113,7 @@ class Projects:
             raise KeyError(name)
         return ProjectMemory(self.root, self.validate(name, item, "audit", probe=False))
 
-    def prepare(self, submission):
+    def prepare(self, submission, *, advisory=None):
         if History.redact(submission["assignment"]) != submission["assignment"]:
             raise ValueError("Remove credentials from the assignment.")
         settings = self.settings()
@@ -130,6 +130,14 @@ class Projects:
         options = Namespace(**{key: submission.get(key) for key in (
             "antigravity_model", "codex_model", "codex_reasoning_effort", "max_review_cycles",
         )})
+        if advisory is not None:
+            if mode != "discuss" or name:
+                raise ValueError("Studio discussion cannot open a repository.")
+            reference = self.list().get(advisory["project"])
+            if reference is not None:
+                options = Namespace(**{key: reference.get(key) for key in (
+                    "antigravity_model", "codex_model", "codex_reasoning_effort",
+                )})
         config = resolve_config(settings["engine"], options, project)
         if mode == "autonomous":
             prepare_autonomous(self.root, project, submission["assignment"], submission.get("criteria"),
@@ -139,13 +147,16 @@ class Projects:
         elif mode == "collaborate":
             prepare_collaboration(project, submission["assignment"], submission.get("criteria"))
         if not submission["dry_run"]:
-            executables = [config.codex_executable]
-            if mode != "audit":
-                executables.append(config.antigravity_executable)
+            providers = DISCUSSION_RECIPIENTS[advisory["recipient"]] if advisory else (
+                ("codex",) if mode == "audit" else AGENTS)
+            executables = [getattr(config, provider + "_executable") for provider in providers]
             if not all(Path(path).is_file() for path in executables):
                 raise ValueError("One or more agent executables are unavailable. Check Settings.")
         self.locations(settings)
-        return submission | {"config": asdict(config), "project_config": item, "settings": settings}
+        payload = submission | {"config": asdict(config), "project_config": item, "settings": settings}
+        if advisory is not None:
+            payload["studio_discussion"] = advisory
+        return payload
 
 
 class RunHistory:
@@ -225,7 +236,7 @@ class RunHistory:
                           else "insufficient_allowance")
                 result = result | {"outcome": reason}
         return {
-            "id": folder.name, "config": config, "result": result, "project": project.get("name"),
+            "id": folder.name, "config": config, "result": result, "project": project.get("name") or config.get("studio_project"),
             "mode": config.get("mode", "discuss"), "assignment": assignment.get("assignment", ""),
             "started": next((event["time"] for event in events if event.get("event") == "run_started"), None),
             "ended": next((event["time"] for event in reversed(events) if event.get("event") == "run_finished"), None),

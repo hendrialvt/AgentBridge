@@ -1,7 +1,7 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
 import { ArrowRight, CircleHelp, FlaskConical, FolderGit2, Plus, RefreshCw, Save, ShieldCheck, Trash2 } from 'lucide-react'
 import { api, useLoad, efforts, models, type Catalog, type Detail, type Effort, type EngineConfig,
-  type ExecutionBackend, type ExecutionBinding, type Job, type Mode, type Policy, type Project, type Settings } from './api'
+  type ExecutionBackend, type ExecutionBinding, type Job, type Mode, type Policy, type Project, type Settings, type ThreadEntry } from './api'
 import { authorizeChange } from './conversation'
 import { Blank, Button, EffortSelect, ErrorText, Field, ModelInput, PageTop, Panel } from './ui'
 
@@ -11,6 +11,8 @@ const initialProject: Project = { repository: '', working_directories: ['.'], al
 
 export function ProjectsPage() {
   const { data, error } = useLoad<Record<string, Project>>('/projects')
+  const archive = useLoad<string[]>('/archived-projects')
+  const [archived, setArchived] = useState<string[]>()
   const [saved, setSaved] = useState<Record<string, Project>>({})
   const [selection, setSelection] = useState('')
   const [draft, setDraft] = useState<Project>(initialProject)
@@ -19,6 +21,7 @@ export function ProjectsPage() {
   const [busy, setBusy] = useState(false)
   const [pathDraft, setPathDraft] = useState({ working: '.', allowed: '' })
   const projects = { ...data, ...saved }
+  const archivedNames = archived ?? archive.data ?? []
   const open = (id: string) => {
     const value = projects[id] || initialProject
     setSelection(id)
@@ -56,7 +59,7 @@ export function ProjectsPage() {
           </button>
           {Object.entries(projects).map(([id, project]) =>
             <button type="button" className={selection === id ? 'selected' : ''} key={id} onClick={() => open(id)}>
-              <FolderGit2 size={16} /><span><strong>{id}</strong><small title={project.repository}>{project.repository}</small></span>
+              <FolderGit2 size={16} /><span><strong>{id}{archivedNames.includes(id) ? ' · Archived' : ''}</strong><small title={project.repository}>{project.repository}</small></span>
             </button>)}
         </div>
       </Panel>
@@ -109,6 +112,13 @@ export function ProjectsPage() {
         </Panel>
         <ErrorText>{feedback.error}</ErrorText>
         <div className="form-actions"><span role="status">{feedback.success || 'Saving a project does not authorize a run.'}</span>
+          {selection && <Button disabled={busy} onClick={async () => {
+            setBusy(true)
+            try { setArchived(await api<string[]>('/archived-projects/' + encodeURIComponent(selection), 'PUT',
+              { archived: !archivedNames.includes(selection) })) }
+            catch (reason) { setFeedback({ error: (reason as Error).message, success: '' }) }
+            finally { setBusy(false) }
+          }}>{archivedNames.includes(selection) ? 'Restore project' : 'Archive project'}</Button>}
           <Button type="submit" tone="primary" disabled={busy}><Save size={15} /> {busy ? 'Validating…' : 'Save project'}</Button></div>
       </form>
       {selection && <div className="project-memory"><ProjectMemory key={selection} name={selection} /></div>}
@@ -167,8 +177,10 @@ const defaultPolicy: Policy = {
   minimum_profile: 'STANDARD', checkpoints: false, disposable_confirmed: false,
 }
 
-export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?: Detail }) {
+export function Workspace({ open, reuse, studio }: { open: (id: string) => void; reuse?: Detail
+  studio?: { id: string; project: string | null; objective: string } }) {
   const projects = useLoad<Record<string, Project>>('/projects')
+  const archived = useLoad<string[]>('/archived-projects')
   const profiles = useLoad<Record<string, string>>('/profiles')
   const settings = useLoad<Settings>('/settings')
   const discovered = useLoad<Catalog>('/models')
@@ -179,9 +191,9 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   const [checkingIsolation, setCheckingIsolation] = useState(false)
   const [catalog, setCatalog] = useState<Catalog>()
   const [refreshing, setRefreshing] = useState(false)
-  const [mode, setMode] = useState<Mode>(reuse?.mode || 'discuss')
-  const [project, setProject] = useState(reuse?.project || '')
-  const [assignment, setAssignment] = useState(reuse?.assignment || '')
+  const [mode, setMode] = useState<Mode>(studio?.project ? 'collaborate' : reuse?.mode || 'discuss')
+  const [project, setProject] = useState(studio?.project || reuse?.project || '')
+  const [assignment, setAssignment] = useState(studio?.objective || reuse?.assignment || '')
   const [criteria, setCriteria] = useState(Object.values(reuse?.session?.criteria || {}).join('\n'))
   const [policy, setPolicy] = useState<Policy>(reuse?.session?.policy
     ? { ...reuse.session.policy, checkpoints: false, disposable_confirmed: false } : defaultPolicy)
@@ -195,6 +207,8 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   const [discussFirst, setDiscussFirst] = useState(false)
   const [authorized, setAuthorized] = useState(false)
   const [busy, setBusy] = useState(false)
+  const submitting = useRef(false)
+  const request = useRef<{ body: string; id: string } | undefined>(undefined)
   const [error, setError] = useState('')
   const change = <T,>(setter: (value: T) => void, value: T) => {
     setter(value)
@@ -212,10 +226,12 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
     finally { setRefreshing(false) }
   }
   const submit = async (preview: boolean) => {
+    if (submitting.current) return
+    submitting.current = true
     setBusy(true)
     setError('')
     try {
-      const job = await api<Job>('/runs', 'POST', {
+      const submission = {
         assignment, mode, project: mode === 'discuss' ? null : project || null,
         antigravity_model: agy || null, codex_model: codex || null, codex_reasoning_effort: effort || null,
         max_review_cycles: cycles ? Number(cycles) : null, review_profile: profile,
@@ -224,10 +240,19 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
         invocation_ceiling: collaborate && ceiling ? Number(ceiling) : null,
         discuss_first: collaborate && discussFirst,
         execution_backend: mode === 'autonomous' ? backend : null,
-      })
-      open(job.id)
+      }
+      if (studio) {
+        const body = JSON.stringify(submission)
+        if (request.current?.body !== body) request.current = { body, id: crypto.randomUUID().replaceAll('-', '') }
+        const entry = await api<ThreadEntry>('/conversations/' + studio.id + '/runs', 'POST',
+          { request_id: request.current.id, submission })
+        open(entry.run_id)
+      } else {
+        const job = await api<Job>('/runs', 'POST', submission)
+        open(job.id)
+      }
     } catch (reason) { setError((reason as Error).message) }
-    finally { setBusy(false) }
+    finally { submitting.current = false; setBusy(false) }
   }
   const current = mode === 'discuss' ? undefined : projects.data?.[project]
   const autonomous = mode === 'autonomous'
@@ -237,11 +262,11 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
   const readiness = [checkedIsolation, isolation.data].find(status => status?.execution.backend === backend)
   const available = catalog || discovered.data
   const limits = collaborate ? ceiling || 'No ceiling' : planned ? policy.max_invocations : mode === 'audit' ? 1 : Number(cycles || settings.data?.engine.max_review_cycles || 1) * 2
-  const ready = Boolean(assignment.trim() && (mode === 'discuss' || project) &&
+  const ready = Boolean(assignment.trim() && (mode === 'discuss' || (current && !archived.data?.includes(project))) &&
     (!(planned || collaborate) || lines(criteria).length) &&
     (!planned || (policy.checkpoints && (!autonomous || policy.disposable_confirmed))))
   return <>
-    <PageTop title="Workspace" text="Prepare an assignment and choose how the agents should collaborate." />
+    {!studio && <PageTop title="Advanced execution" text="Prepare an assignment and choose how the agents should collaborate." />}
     <ErrorText>{error || projects.error || profiles.error || settings.error}</ErrorText>
     <div className="workspace-layout">
       <div className="stack">
@@ -249,15 +274,15 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
           <div className="panel-body stack">
             <div className="form-grid">
               <Field label="Operating mode"><select value={mode} onChange={e => change(setMode, e.target.value as Mode)}>
-                <option value="discuss">DISCUSS · Advisory proposal</option><option value="develop">DEVELOP · Isolated implementation</option>
+                {!studio?.project && <option value="discuss">DISCUSS · Advisory proposal</option>}<option value="develop">DEVELOP · Scoped Git worktree</option>
                 <option value="audit">AUDIT · Independent review</option><option value="assisted">ASSISTED · Manager plan and owner-authorized tasks</option>
                 <option value="collaborate">COLLABORATE · Supervised engineering conversation</option>
                 <option value="autonomous">AUTONOMOUS · Objective and tasks</option>
               </select></Field>
-              <Field label="Project"><select value={mode === 'discuss' ? '' : project} disabled={mode === 'discuss'}
+              <Field label="Project"><select value={mode === 'discuss' ? '' : project} disabled={mode === 'discuss' || Boolean(studio)}
                 onChange={e => change(setProject, e.target.value)}>
                 <option value="">{mode === 'discuss' ? 'AgentBridge workspace' : 'Choose a registered project'}</option>
-                {Object.keys(projects.data || {}).map(name => <option key={name}>{name}</option>)}
+                {Object.keys(projects.data || {}).filter(name => !archived.data?.includes(name)).map(name => <option key={name}>{name}</option>)}
               </select></Field>
             </div>
             {mode === 'audit' && <Field label="Diff base" hint="Optional commit or Git ref. Defaults to HEAD.">
@@ -270,6 +295,17 @@ export function Workspace({ open, reuse }: { open: (id: string) => void; reuse?:
             </Field>}
           </div>
         </Panel>
+        {current && <Panel title="Registered scope and verification">
+          <div className="panel-body stack">
+            <div><strong>Repository</strong><div className="mono">{current.repository}</div></div>
+            <div><strong>Authorized source paths</strong>
+              <ul className="criteria-list">{current.allowed_paths.map(path => <li key={path}><code>{path}</code></li>)}</ul></div>
+            <div><strong>Verification</strong>
+              {current.verification.length ? <ul className="criteria-list">{current.verification.map((command, index) =>
+                <li key={index}><code>{JSON.stringify(command.argv)}</code> · {command.cwd} · {command.timeout_seconds}s</li>)}</ul>
+                : <p className="muted">No verification commands configured.</p>}</div>
+          </div>
+        </Panel>}
         <Panel title="Models and review" action={<Button disabled={refreshing} onClick={() => void refresh()}>
           <RefreshCw size={14} /> {refreshing ? 'Refreshing…' : 'Refresh model lists'}</Button>}>
           <div className="panel-body form-grid">

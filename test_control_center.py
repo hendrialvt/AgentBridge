@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from dataclasses import asdict
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 
 from agentbridge import History, ROOT, REVIEW_PROFILES, validate_review
-from bridge_adapters import AntigravityAdapter, CANCEL_REQUESTED, Response, run_process
+from bridge_adapters import AntigravityAdapter, CANCEL_REQUESTED, CodexAdapter, Response, run_process
 from bridge_assisted import can_repair_plan, continuation_offer
 from bridge_plan import review_selection
 from bridge_autonomous import Policy, eligible_task, validate_plan
@@ -25,6 +26,7 @@ from test_autonomous import AUTHORITY, item, plan, response
 URL = "http://127.0.0.1:8765"
 MUTATION = {"Origin": URL, "X-AgentBridge": "local-ui"}
 REAL_ANTIGRAVITY_RUN = AntigravityAdapter.run
+REAL_CODEX_RUN = CodexAdapter.run
 
 
 class ControlCenterTests(unittest.TestCase):
@@ -40,7 +42,8 @@ class ControlCenterTests(unittest.TestCase):
         write_json(self.root / "config.json", self.engine)
         self.launch = Mock(return_value=Mock(poll=Mock(return_value=None)))
         self.manager = ExecutionManager(self.root, self.launch)
-        self.client = self.enterContext(TestClient(create_app(self.root, manager=self.manager), base_url=URL))
+        self.server = self.enterContext(ExitStack())
+        self.client = self.server.enter_context(TestClient(create_app(self.root, manager=self.manager), base_url=URL))
         self.agy = self.enterContext(patch("agentbridge.AntigravityAdapter.run", autospec=True))
         self.codex = self.enterContext(patch("agentbridge.CodexAdapter.run", autospec=True))
         self.agy.return_value = Response(text="Proposal", exit_code=0)
@@ -211,11 +214,21 @@ class ControlCenterTests(unittest.TestCase):
         self.codex.return_value = response({"verdict": "APPROVE", "summary": "Verified the objective",
                                             "criteria_met": ["A1"], "findings": []})
         params = {"mode": "collaborate", "project": "fixture", "dry_run": False,
-                  "criteria": ["Set the value to 1"], "invocation_ceiling": 1}
+                  "criteria": ["Set the value to 1"], "invocation_ceiling": 1, "assignment": "Improve queue defaults."}
         self.assertEqual(self.submit(**params).status_code, 403)
-        started = self.submit(**params, authorized=True)
+        thread = self.client.post("/api/conversations", headers=MUTATION,
+                                  json={"project": "fixture", "title": "Queue engineering"}).json()
+        linked = f"/api/conversations/{thread['id']}/runs"
+        request = {"request_id": "a" * 32, "submission": params}
+        self.assertEqual(self.client.post(linked, headers=MUTATION, json=request).status_code, 403)
+        request["submission"]["authorized"] = True
+        changed_scope = request | {"submission": request["submission"] | {"project": "different"}}
+        self.assertEqual(self.client.post(linked, headers=MUTATION, json=changed_scope).status_code, 400)
+        started = self.client.post(linked, headers=MUTATION, json=request)
         self.assertEqual(started.status_code, 202, started.text)
-        run_id = started.json()["id"]
+        self.assertEqual(self.client.post(linked, headers=MUTATION, json=request).json(), started.json())
+        self.launch.assert_called_once()
+        run_id = started.json()["run_id"]
         path = "/api/runs/" + run_id
         run_worker(self.root, run_id)
         first = self.client.get(path).json()
@@ -241,6 +254,108 @@ class ControlCenterTests(unittest.TestCase):
         self.assertIn("Check the exact value.", self.codex.call_args.args[1])
         self.assertIn("Updated the fixture", self.codex.call_args.args[1])
         self.assertEqual(git.text(target, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.client.get(f"/api/conversations/{thread['id']}").json()["entries"][0]["run_id"], run_id)
+
+    def test_studio_discussion_routes_real_adapters_and_discards_workspace_permissions(self):
+        self.sign_in()
+        # A selected project supplies written context and model defaults without opening its repository.
+        write_json(self.root / "projects.local.json", {"design": {"repository": "unused",
+                    "instructions": "Stay within the queue design.", "codex_model": self.engine["codex_model"]}})
+        thread = self.client.post("/api/conversations", headers=MUTATION,
+                                  json={"project": "design", "title": "Design notes"}).json()
+        path = f"/api/conversations/{thread['id']}/messages"
+        self.agy.side_effect = REAL_ANTIGRAVITY_RUN
+        self.codex.side_effect = REAL_CODEX_RUN
+        calls = []
+
+        def transport(argv, cwd, timeout, stdin):
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertNotEqual(cwd, self.root)
+            if stdin is not None:
+                self.assertIn("read-only", argv)
+                self.assertIn("shell_tool", argv)
+                self.assertNotIn("--output-schema", argv)
+                prompt = stdin.decode("utf-8")
+                output = "\n".join(json.dumps(event) for event in [
+                    {"type": "item.completed", "item": {"type": "agent_message", "text": "Codex **advice**"}},
+                    {"type": "turn.completed", "usage": {"input_tokens": 7}},
+                ])
+                calls.append("codex")
+            else:
+                self.assertIn("plan", argv)
+                self.assertIn("--sandbox", argv)
+                self.assertNotIn("--conversation", argv)
+                prompt = argv[-1]
+                output = json.dumps({"status": "SUCCESS", "response": "Antigravity advice"})
+                calls.append("antigravity")
+            self.assertIn("Do not use tools", prompt)
+            self.assertIn("queue design", prompt)
+            self.assertNotIn("unused", prompt)
+            if len(calls) > 1:
+                self.assertIn("Skip repository edits", prompt)
+            return Response(exit_code=0), output.encode("utf-8"), b""
+
+        with patch("bridge_adapters.run_process", side_effect=transport):
+            for index, (message, recipient) in enumerate([
+                ("@Codex Skip repository edits", "antigravity"),
+                ("Tell me more", "antigravity"),
+                ("@Team Compare approaches", "codex"),
+            ], 1):
+                request = {"request_id": f"{index:032x}", "message": message, "recipient": recipient}
+                response = self.client.post(path, headers=MUTATION, json=request)
+                self.assertEqual(response.status_code, 202, response.text)
+                entry = response.json()
+                self.assertEqual(self.client.post(path, headers=MUTATION, json=request).json(), entry)
+                self.assertEqual(self.client.post(path, headers=MUTATION,
+                                                 json=request | {"message": "Changed"}).status_code, 400)
+                run_id = entry["run_id"]
+                payload = read_json(job_path(self.root, run_id) / "request.json")
+                self.assertEqual(payload["mode"], "discuss")
+                self.assertIsNone(payload["project_config"])
+                run_worker(self.root, run_id)
+                run_worker(self.root, run_id)
+                details = self.client.get(f"/api/runs/{run_id}").json()
+                self.assertEqual(details["result"]["outcome"], "discussion_completed")
+                self.assertEqual(details["project"], "design")
+                self.assertIsNone(details["result"]["usage"]["codex"]["output_tokens"])
+                self.assertFalse(any(event["event"] == "worktree_created" for event in details["events"]))
+                self.assertEqual(self.client.post(path, headers=MUTATION, json=request).json(), entry)
+                with self.client.stream("GET", f"/api/runs/{run_id}/events", headers={"Last-Event-ID": "1"}) as stream:
+                    events = "".join(stream.iter_text())
+                    self.assertIn("event: done", events)
+                    self.assertNotIn("id: 1\n", events)
+        self.assertEqual(calls, ["codex", "antigravity", "antigravity", "codex"])
+        self.assertEqual(self.launch.call_count, 3)
+
+    def test_studio_thread_lifecycle_and_archive_survive_server_restart(self):
+        self.assertEqual(self.client.get("/api/conversations").status_code, 401)
+        key = self.sign_in()
+        self.assertEqual(self.client.post("/api/conversations", json={"title": "Missing origin"}).status_code, 403)
+        invalid = self.client.post("/api/conversations", headers=MUTATION,
+                                   json={"title": "Unknown", "project": "missing"})
+        self.assertEqual(invalid.status_code, 400)
+        general = self.client.post("/api/conversations", headers=MUTATION, json={"title": "General notes"}).json()
+        path = f"/api/conversations/{general['id']}"
+        self.assertIsNone(general["project"])
+        self.assertEqual(self.client.patch(path, headers=MUTATION,
+                                          json={"title": "Renamed", "archived": True}).status_code, 200)
+        request = {"request_id": "c" * 32, "message": "An idea", "recipient": "codex"}
+        self.assertEqual(self.client.post(path + "/messages", headers=MUTATION, json=request).status_code, 400)
+        self.server.close()
+        with TestClient(create_app(self.root, manager=ExecutionManager(self.root, self.launch)), base_url=URL) as restarted:
+            self.assertEqual(restarted.post("/api/login", headers=MUTATION, json={"key": key}).status_code, 200)
+            self.assertEqual(restarted.get(path).json()["title"], "Renamed")
+            self.assertTrue(restarted.get("/api/conversations").json()[0]["archived"])
+            self.assertFalse(restarted.patch(path, headers=MUTATION, json={"archived": False}).json()["archived"])
+            write_json(self.root / "projects.local.json", {"saved": {"repository": "preserve"}})
+            self.assertEqual(restarted.put("/api/archived-projects/saved", headers=MUTATION,
+                                           json={"archived": True}).json(), ["saved"])
+            self.assertIn("saved", restarted.get("/api/projects").json())
+            self.assertEqual(restarted.post("/api/conversations", headers=MUTATION,
+                                            json={"title": "Archived project", "project": "saved"}).status_code, 400)
+            self.assertEqual(restarted.put("/api/archived-projects/saved", headers=MUTATION,
+                                           json={"archived": False}).json(), [])
+        self.launch.assert_not_called()
 
     def test_expense_review_profile_and_saved_continuation_limits(self):
         saved = read_json(ROOT / "test_fixtures" / "expense-review-limit.json")

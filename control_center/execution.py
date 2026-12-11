@@ -79,7 +79,8 @@ class ExecutionManager:
             result = {}
         timely = not state.get("resumed_at") or result.get("finished_at", "") >= state["resumed_at"]
         if state["mode"] not in {"assisted", "collaborate"} and timely and result.get("outcome") in {
-                "approved", "blocked", "dry_run", "invocation_limit", "audit_findings", "error", "objective_completed"}:
+                "approved", "blocked", "dry_run", "invocation_limit", "audit_findings", "error", "objective_completed",
+                "discussion_completed"}:
             error = result.get("error") or {}
             state.update(status="cancelled" if error.get("kind") == "cancelled" else "finished",
                          outcome=result["outcome"], ended=utc_now())
@@ -152,7 +153,7 @@ class ExecutionManager:
         with Lease(self.private / "engine.lock") as available:
             return not available
 
-    def start(self, payload):
+    def start(self, payload, *, link=None):
         if not payload["dry_run"] and payload.get("authorized") is not True:
             raise ValueError("Explicit owner authorization is required.")
         if payload["mode"] == "autonomous":
@@ -171,10 +172,13 @@ class ExecutionManager:
             folder = job_path(self.root, run_id)
             state = {
                 "id": run_id, "status": "queued", "submitted": utc_now(), "mode": payload["mode"],
-                "project": payload.get("project"), "dry_run": payload["dry_run"],
+                "project": payload.get("project") or payload.get("studio_discussion", {}).get("project"),
+                "dry_run": payload["dry_run"],
             }
             if "execution" in payload:
                 state["execution"] = payload["execution"]
+            if link is not None:
+                link(state)
             write_json(folder / "request.json", payload)
             write_json(folder / "state.json", state)
             write_json(self.private / "active.json", {"id": run_id})
@@ -349,8 +353,11 @@ def run_worker(root, run_id):
                                                    review_profile=payload["review_profile"])
                     result = session.run(dry_run=payload["dry_run"], approval=collaboration)
                 else:
+                    advisory = payload.get("studio_discussion")
+                    if advisory is not None and (payload["mode"] != "discuss" or engineering is not None):
+                        raise ValueError("Invalid Studio discussion request.")
                     result = workflow(payload["assignment"], config, history, dry_run=payload["dry_run"],
-                                      engineering=engineering, review_profile=payload["review_profile"])
+                                      engineering=engineering, review_profile=payload["review_profile"], advisory=advisory)
                 error = result.get("error") or {}
                 state.update(status="cancelled" if error.get("kind") == "cancelled" else "finished",
                              outcome=result["outcome"])

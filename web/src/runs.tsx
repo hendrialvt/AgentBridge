@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowLeft, ArrowRight, Check, CircleStop, Clock3, Code2, Copy, Cpu, GitFork, ListChecks, Search, Sparkles, Terminal } from 'lucide-react'
 import { agents, api, count, counters, displayTime, human, isActive, outcomeLabel, useLoad,
   type Counts, type Detail, type Message, type Overview, type RecordedEvent, type Run, type Usage, type UsageRow } from './api'
-import { acceptEvent, safeInline, splitDiff } from './conversation'
+import { acceptEvent, markdownBlocks, safeInline, splitDiff } from './conversation'
 import { Badge, Blank, Button, ErrorText, Field, NewAssignment, PageTop, Panel, RunTable, TokenList } from './ui'
 
 export function OverviewPage({ open, openLive, workspace, history }: {
@@ -216,38 +216,76 @@ function AcceptanceCommands({ acceptance }: { acceptance?: Detail['acceptance'] 
 
 const participants = { owner: 'Owner', manager: 'Manager', antigravity: 'Antigravity', codex: 'Codex', controller: 'Controller' }
 
-function SafeMessage({ text }: { text: string }) {
-  return <div className="agent-copy">{text.split(/\r?\n/).map((line, i) => <div key={i}>{
-    line ? safeInline(line).map((part, j) => part.kind === 'code' ? <code key={j}>{part.value}</code>
-      : part.kind === 'strong' ? <strong key={j}>{part.value}</strong> : <span key={j}>{part.value}</span>) : <br />}
-  </div>)}</div>
+function inline(text: string) {
+  return safeInline(text).map((part, key) => part.kind === 'code' ? <code key={key}>{part.value}</code>
+    : part.kind === 'strong' ? <strong key={key}>{part.value}</strong> : <span key={key}>{part.value}</span>)
 }
 
-function Conversation({ messages, running }: { messages: Message[]; running?: RecordedEvent }) {
-  return <Panel title="Conversation" action={<Clock3 size={16} />}>
+function CodeMessage({ value, language }: { value: string; language: string }) {
+  const [status, setStatus] = useState('')
+  return <figure className="chat-code"><figcaption><span>{language || 'Code'}</span>
+    <Button tone="quiet" onClick={() => void navigator.clipboard.writeText(value)
+      .then(() => setStatus('Copied')).catch(() => setStatus('Copy failed'))}><Copy size={13} /> {status || 'Copy'}</Button>
+  </figcaption><pre><code>{value}</code></pre></figure>
+}
+
+export function SafeMessage({ text }: { text: string }) {
+  return <div className="agent-copy">{markdownBlocks(text).map((block, key) => {
+    if (block.kind === 'code') return <CodeMessage key={key} {...block} />
+    if (block.kind === 'list') {
+      const Tag = block.ordered ? 'ol' : 'ul'
+      return <Tag key={key}>{block.items.map((item, index) => <li key={index}>{inline(item)}</li>)}</Tag>
+    }
+    const Tag = block.kind === 'heading' ? 'h3' : block.kind === 'quote' ? 'blockquote' : 'p'
+    return <Tag key={key}>{inline(block.value)}</Tag>
+  })}</div>
+}
+
+function messageContent(message: Message): { text?: string | null; findings?: Finding[] } {
+  const plain = { text: message.text }
+  if (!message.text || message.participant === 'owner' || message.participant === 'controller') return plain
+  try {
+    const data = JSON.parse(message.text)
+    if (typeof data?.summary === 'string' && ['intent', 'verdict', 'disposition'].some(field => field in data)) {
+      const findings = Array.isArray(data.findings) ? data.findings.filter((finding: Partial<Finding> | null) =>
+        finding && typeof finding.description === 'string' && typeof finding.blocking === 'boolean') : undefined
+      return { text: data.summary, findings }
+    }
+  } catch { /* Prose responses are rendered directly. */ }
+  return plain
+}
+
+function Conversation({ messages, running, embedded }: { messages: Message[]; running?: RecordedEvent; embedded?: boolean }) {
+  const content = <>
     {messages.length === 0 && !running && <Blank>No conversation recorded yet.</Blank>}
     <ol className="conversation-list">{messages.map(message => {
       const controller = message.participant === 'controller'
       const label = labels[message.event || ''] || human(message.event)
+      const { text, findings } = messageContent(message)
       const note = [message.task, message.status, message.outcome && human(message.outcome),
+        message.event === 'verification_finished' ? message.exit_code === 0 ? 'Passed' : 'Failed' : null,
+        message.verdict && human(message.verdict),
         message.cycle ? 'Cycle ' + message.cycle : null, message.duration_seconds != null ? message.duration_seconds + ' s' : null]
         .filter(Boolean).join(' · ')
       return <li key={message.id} className={'conversation-item participant-' + message.participant}>
         <header><strong>{participants[message.participant]}</strong>{message.model && <code>{message.model}</code>}
           {message.role && message.role !== 'manager' && <span>{message.role}</span>}<time>{displayTime(message.time)}</time></header>
         {controller && <p>{label}</p>}{note && <p className="muted">{note}</p>}
-        {message.text && <SafeMessage text={message.text} />}
+        {text && <SafeMessage text={text} />}
+        {findings?.length ? <ul className="criteria-list">{findings.map((finding, index) =>
+          <li key={index}><strong>{finding.blocking ? 'Blocking' : 'Advisory'}</strong> · {finding.description}</li>)}</ul> : null}
         {message.error && <p className="warning-text">{message.error.message}</p>}
         {message.usage && <details><summary>Provider-reported tokens</summary><TokenList usage={message.usage} /></details>}
         {message.reported_session_usage && <details><summary>Provider reading for resumed conversation</summary>
           <TokenList usage={message.reported_session_usage} /></details>}
-        {message.prompt_bytes != null && <small>AgentBridge prompt · {count(message.prompt_bytes)} bytes</small>}
+        {message.prompt_bytes != null && !embedded && <small>AgentBridge prompt · {count(message.prompt_bytes)} bytes</small>}
       </li>
     })}
     {running && <li className="conversation-item participant-controller"><strong>{running.role === 'manager' ? 'Manager'
       : running.agent ? agents[running.agent] : 'Controller'}</strong><p className="muted">Running{running.task ? ' · ' + running.task : ''}…</p></li>}
     </ol>
-  </Panel>
+  </>
+  return embedded ? content : <Panel title="Conversation" action={<Clock3 size={16} />}>{content}</Panel>
 }
 
 function SessionPlan({ detail, authorize, submitting }: { detail: Detail; authorize: (task: string) => void; submitting: boolean }) {
@@ -319,7 +357,10 @@ function SessionPlan({ detail, authorize, submitting }: { detail: Detail; author
   </div>
 }
 
-export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; back: () => void; reuse: (detail: Detail) => void }) {
+export function RunPage({ id, live, back, reuse, embedded }: {
+  id: string; live: boolean; back: () => void; reuse: (detail: Detail) => void
+  embedded?: { project: string | null }
+}) {
   const [detail, setDetail] = useState<Detail>()
   const [error, setError] = useState('')
   const [tab, setTab] = useState('conversation')
@@ -327,6 +368,8 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
   const [authorizing, setAuthorizing] = useState(false)
   const [ownerInstruction, setOwnerInstruction] = useState('')
   const [newCeiling, setNewCeiling] = useState('')
+  const [revision, setRevision] = useState(0)
+  const submitting = useRef(false)
   const [clock, setClock] = useState(Date.now())
   useEffect(() => {
     if (!isActive(detail?.state)) return
@@ -363,9 +406,11 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
       feed.onerror = () => { void refresh() }
     })
     return () => { alive = false; feed?.close() }
-  }, [id, live])
-  if (!detail) return <><PageTop title={live ? 'Live execution' : 'Run details'} text="Read recorded run activity." />
-    {error ? <ErrorText>{error}</ErrorText> : <Blank>Loading run…</Blank>}</>
+  }, [id, live, revision])
+  if (!detail) return <>
+    {!embedded && <PageTop title={live ? 'Live execution' : 'Run details'} text="Read recorded run activity." />}
+    {error ? <ErrorText>{error}</ErrorText> : <Blank>Loading run…</Blank>}
+  </>
   const active = isActive(detail.state)
   const last = [...detail.events].reverse().find(event => event.agent)
   const files = (prefix: string) => detail.artifacts.filter(name => name.startsWith(prefix))
@@ -389,26 +434,117 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
     } catch (reason) { setError((reason as Error).message) }
     finally { setCancelling(false) }
   }
+  const reload = () => {
+    if (embedded) setRevision(value => value + 1)
+    else { window.location.hash = 'live/' + id; window.location.reload() }
+  }
   const authorize = async (task?: string, continuation?: NonNullable<Detail['continuation']>) => {
+    if (submitting.current) return
+    submitting.current = true
     setAuthorizing(true); setError('')
     try {
       const endpoint = continuation ? '/tasks/continue' : task ? '/tasks/authorize' : '/plan/repair'
       await api('/runs/' + id + endpoint, 'POST', { task, ...continuation, authorized: true })
-      window.location.hash = 'live/' + id
-      window.location.reload()
+      reload()
     } catch (reason) { setError((reason as Error).message) }
-    finally { setAuthorizing(false) }
+    finally { submitting.current = false; setAuthorizing(false) }
   }
   const authorizeCollaboration = async (turn: string, ordinal: number) => {
+    if (submitting.current) return
+    submitting.current = true
     setAuthorizing(true); setError('')
     try {
       await api('/runs/' + id + '/collaboration/authorize', 'POST', { turn, ordinal, authorized: true,
         instruction: turn === 'stop' ? null : ownerInstruction.trim() || null,
         invocation_ceiling: turn !== 'stop' && newCeiling ? Number(newCeiling) : null })
-      window.location.hash = 'live/' + id
-      window.location.reload()
+      setOwnerInstruction('')
+      setNewCeiling('')
+      reload()
     } catch (reason) { setError((reason as Error).message) }
-    finally { setAuthorizing(false) }
+    finally { submitting.current = false; setAuthorizing(false) }
+  }
+  const remaining = collaboration?.invocation_ceiling === null ? 'No ceiling' : detail.session?.remaining_invocations
+    ?? detail.result.remaining_invocations ?? [...detail.events].reverse().find(event => event.remaining_invocations !== undefined)?.remaining_invocations
+  const cancelButton = <Button tone="danger" disabled={cancelling || detail.state?.status === 'cancelling'} onClick={() => void cancel()}>
+    <CircleStop size={16} /> {detail.state?.status === 'cancelling' ? 'Cancelling' : 'Cancel execution'}</Button>
+  const actions = <div className="run-actions">
+    {!embedded && detail.assignment && <Button onClick={() => reuse(detail)}>Reuse assignment</Button>}
+    {detail.can_repair_plan && <Button disabled={authorizing} onClick={() => {
+      if (window.confirm('Authorize one additional Codex Manager call to repair this plan?')) void authorize()
+    }}>Repair Manager plan</Button>}
+    {detail.continuation && <Button disabled={authorizing} onClick={() => {
+      const offer = detail.continuation!
+      if (window.confirm(`Authorize cycle ${offer.cycle} for ${offer.task} with ${offer.extra_invocations} additional calls ` +
+        `(total allowance ${offer.invocation_limit})? The recorded review and file scope will be reused.`)) void authorize(undefined, offer)
+    }}>Continue revision · {detail.continuation.extra_invocations} additional calls</Button>}
+    {detail.mode === 'autonomous' && detail.session?.checkpoint && ['cancelled', 'interrupted'].includes(detail.state?.status || '') &&
+      <Button onClick={() => {
+        if (window.confirm('Authorize remaining work under the original policy? Prior invocations still count.'))
+          void api('/runs/' + id + '/resume', 'POST', { authorized: true }).then(reload)
+            .catch(reason => setError(reason.message))
+      }}>Resume authorized session</Button>}
+  </div>
+  const collaborationEvidence = collaboration && <Panel title={offer ? 'Next turn requires authorization' : 'Collaboration evidence'}>
+    <div className="panel-body stack">
+      {collaboration.reason && <p>{collaboration.reason}</p>}
+      {offer && <p><strong>{turnNames[offer.turn] || offer.turn}</strong> · {embedded?.project || detail.project}
+        {remaining != null && <> · {typeof remaining === 'number' ? remaining + ' calls remaining' : remaining}</>}</p>}
+      {offer && <p className="muted">Uses the recorded project scope and the desktop account. The CLI can have access outside the worktree. Git checks limit accepted changes.</p>}
+      <p>{collaboration.review_profile} review · {collaboration.review_profile_reason}</p>
+      <ul>{Object.entries(detail.session!.criteria).map(([key, value]) => <li key={key}><code>{key}</code> {value}</li>)}</ul>
+      {!!collaboration.changed_paths.length && <p>Changed files · {collaboration.changed_paths.join(', ')}</p>}
+      {collaboration.verification && <p>Verification · {collaboration.verification.passed ? 'Passed' : 'Failed'}</p>}
+      {collaboration.review && <>
+        <p>{collaboration.review.summary}</p>
+        {collaboration.review.findings.map((finding, index) => <p key={index}>
+          {finding.blocking ? 'Blocking' : 'Advisory'} · {finding.description}</p>)}
+      </>}
+      {collaboration.completion && <p>Approved checkpoint · <code>{collaboration.completion.checkpoint}</code></p>}
+      {offer && <>
+        <Field label={requiresInstruction ? 'Direction required to continue' : 'Additional instructions'}>
+          <textarea value={ownerInstruction} onChange={e => setOwnerInstruction(e.target.value)} maxLength={2000} rows={3} />
+        </Field>
+        {collaboration.invocation_ceiling !== null && <Field label="Increase total ceiling (optional)">
+          <input type="number" min={collaboration.invocation_ceiling + 1} max={1000000} value={newCeiling}
+            onChange={e => setNewCeiling(e.target.value)} />
+        </Field>}
+        <Button tone="primary" disabled={authorizing || (requiresInstruction && !ownerInstruction.trim()) ||
+          (collaboration.invocation_ceiling !== null && offer.ordinal > collaboration.invocation_ceiling && !newCeiling)}
+          onClick={() => { if (window.confirm('Authorize one provider call under the recorded scope' +
+            (newCeiling ? ` and increase the total invocation ceiling to ${newCeiling}` : '') + '?'))
+            void authorizeCollaboration(offer.turn, offer.ordinal) }}>
+          Authorize {turnNames[offer.turn] || offer.turn}</Button>
+      </>}
+      {!active && collaboration.anchor && !['stopped', 'objective_completed'].includes(detail.result.outcome || '') &&
+        <Button disabled={authorizing} onClick={() => void authorizeCollaboration('stop', calls + 1)}>Stop collaboration</Button>}
+    </div></Panel>
+  if (embedded) {
+    const lastEvent = detail.events.at(-1)
+    const reviewing = running?.role === 'reviewer' || running?.agent === 'codex' && ['develop', 'audit'].includes(detail.mode)
+    const implementing = ['implement', 'engineer'].includes(running?.role || '') ||
+      (running?.agent === 'antigravity' && detail.mode === 'develop')
+    const phase = detail.state?.status === 'running'
+      ? lastEvent?.event === 'verification_started' ? 'Verifying'
+        : reviewing ? 'Reviewing' : implementing ? 'Implementing'
+          : running?.role === 'manager' ? 'Planning' : running ? 'Discussing' : 'Running'
+      : active ? detail.state?.status : offer ? 'Awaiting authorization' : outcome
+    return <section className="thread-run">
+      <div className="thread-run-status"><Badge state={phase} />{active && cancelButton}</div>
+      <ErrorText>{error || detail.result.error?.message || detail.state?.message}</ErrorText>
+      <Conversation embedded messages={(detail.conversation || []).filter(message => message.id !== 'owner'
+        && (message.participant !== 'controller' || ['verification_started', 'verification_finished', 'review_validated',
+          'collaboration_paused', 'collaboration_completed', 'task_checkpoint'].includes(message.event || '')))}
+        running={running} />
+      {actions}
+      {collaborationEvidence}
+      {detail.mode === 'assisted' && detail.session && <details open={!active}><summary>Manager plan and task authorization</summary>
+        <p className="muted">{embedded.project} · {remaining ?? 'Unknown'} calls remaining. The registered worktree scope applies.
+          Desktop-account tools can access files outside that scope.</p>
+        <SessionPlan detail={detail} authorize={task => void authorize(task)} submitting={authorizing} /></details>}
+      <details className="technical-link"><summary>Technical details</summary>
+        <a href={'#live/' + id}>Open activity, raw responses and execution evidence</a>
+      </details>
+    </section>
   }
   return <>
     <Button tone="quiet" onClick={back}><ArrowLeft size={15} /> Back to history</Button>
@@ -416,25 +552,7 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
       action={active ? <Button tone="danger" disabled={cancelling || detail.state?.status === 'cancelling'} onClick={() => void cancel()}>
         <CircleStop size={16} /> {detail.state?.status === 'cancelling' ? 'Cancelling' : 'Cancel execution'}</Button> : <Badge state={outcome} />} />
     <ErrorText>{error || detail.result.error?.message || detail.state?.message}</ErrorText>
-    <div className="run-actions">
-      {detail.assignment && <Button onClick={() => reuse(detail)}>Reuse assignment</Button>}
-      {detail.can_repair_plan && <Button disabled={authorizing} onClick={() => {
-        if (window.confirm('Authorize one additional Codex Manager call to repair this plan?')) void authorize()
-      }}>Repair Manager plan</Button>}
-      {detail.continuation && <Button disabled={authorizing} onClick={() => {
-        const offer = detail.continuation!
-        if (window.confirm(`Authorize cycle ${offer.cycle} for ${offer.task} with ${offer.extra_invocations} additional calls ` +
-          `(total allowance ${offer.invocation_limit})? The recorded review and file scope will be reused.`)) void authorize(undefined, offer)
-      }}>Continue revision · {detail.continuation.extra_invocations} additional calls</Button>}
-      {detail.mode === 'autonomous' && detail.session?.checkpoint && ['cancelled', 'interrupted'].includes(detail.state?.status || '') &&
-        <Button onClick={() => {
-          if (window.confirm('Authorize remaining work under the original policy? Prior invocations still count.'))
-            void api<Detail['state']>('/runs/' + id + '/resume', 'POST', { authorized: true })
-              .then(state => setDetail(old => old ? { ...old, state } : old))
-              .then(() => { window.location.hash = 'live/' + id; window.location.reload() })
-              .catch(reason => setError(reason.message))
-        }}>Resume authorized session</Button>}
-    </div>
+    {actions}
     <div className="run-stats">
       <div><span>Mode and project</span><strong>{detail.mode.toUpperCase()}</strong><small>{detail.project || 'AgentBridge'}</small></div>
       <div><span>{active ? 'Current agent' : collaboration ? 'Provider calls' : detail.session ? 'Recorded tasks' : 'Review cycles'}</span>
@@ -454,36 +572,7 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
     </div>
     {tab === 'conversation' && <>
       <Conversation messages={detail.conversation || []} running={running} />
-      {collaboration && <Panel title="Collaboration evidence"><div className="panel-body stack">
-        {collaboration.reason && <p>{collaboration.reason}</p>}
-        <p>{collaboration.review_profile} review · {collaboration.review_profile_reason}</p>
-        <ul>{Object.entries(detail.session!.criteria).map(([key, value]) => <li key={key}><code>{key}</code> {value}</li>)}</ul>
-        {!!collaboration.changed_paths.length && <p>Changed files · {collaboration.changed_paths.join(', ')}</p>}
-        {collaboration.verification && <p>Verification · {collaboration.verification.passed ? 'Passed' : 'Failed'}</p>}
-        {collaboration.review && <>
-          <p>{collaboration.review.summary}</p>
-          {collaboration.review.findings.map((finding, index) => <p key={index}>
-            {finding.blocking ? 'Blocking' : 'Advisory'} · {finding.description}</p>)}
-        </>}
-        {collaboration.completion && <p>Approved checkpoint · <code>{collaboration.completion.checkpoint}</code></p>}
-        {offer && <>
-          <Field label={requiresInstruction ? 'Direction required to continue' : 'Additional instructions'}>
-            <textarea value={ownerInstruction} onChange={e => setOwnerInstruction(e.target.value)} maxLength={2000} rows={3} />
-          </Field>
-          {collaboration.invocation_ceiling !== null && <Field label="Increase total ceiling (optional)">
-            <input type="number" min={collaboration.invocation_ceiling + 1} max={1000000} value={newCeiling}
-              onChange={e => setNewCeiling(e.target.value)} />
-          </Field>}
-          <Button tone="primary" disabled={authorizing || (requiresInstruction && !ownerInstruction.trim()) ||
-            (collaboration.invocation_ceiling !== null && offer.ordinal > collaboration.invocation_ceiling && !newCeiling)}
-            onClick={() => { if (window.confirm('Authorize one provider call under the recorded scope' +
-              (newCeiling ? ` and increase the total invocation ceiling to ${newCeiling}` : '') + '?'))
-              void authorizeCollaboration(offer.turn, offer.ordinal) }}>
-            Authorize {turnNames[offer.turn] || offer.turn}</Button>
-        </>}
-        {!active && collaboration.anchor && !['stopped', 'objective_completed'].includes(detail.result.outcome || '') &&
-          <Button disabled={authorizing} onClick={() => void authorizeCollaboration('stop', calls + 1)}>Stop collaboration</Button>}
-      </div></Panel>}
+      {collaborationEvidence}
     </>}
     {tab === 'plan' && <SessionPlan detail={detail} authorize={task => void authorize(task)} submitting={authorizing} />}
     {tab === 'summary' && <div className="stack">

@@ -1,8 +1,8 @@
-# AgentBridge v0.5
+# AgentBridge Studio v0.7
 
-AgentBridge connects Antigravity and Codex on Windows using Python 3.12 and the standard library. It reads structured Codex verdicts, tracks each provider’s usage, and keeps private run history locally. The original proof of concept remains in `bridge.ps1`.
+AgentBridge Studio is a local conversational engineering workspace for Antigravity and Codex on Windows. AgentBridge is the engine behind discussions, scoped implementation, verification, independent review and local Git checkpoints. The original proof of concept remains in `bridge.ps1`.
 
-## Start the local control center
+## Start Studio
 
 Install Python 3.12 and Node.js 22.12 or later with npm. The dashboard uses FastAPI 0.135.1, Uvicorn 0.41.0, React 19.2.4, TypeScript 5.9.3, Vite 7.3.1, and Tailwind CSS 4.2.1. Python dependency pins are in `requirements-web.txt` and frontend dependency pins are in `web/package-lock.json`.
 
@@ -19,15 +19,43 @@ Get-Content -LiteralPath .\.agentbridge-web\access-key
 
 Keep that file private. The browser uses an HTTP-only, same-site session cookie, and you must sign in again after restarting the server or when the session expires. The server binds to IPv4 loopback and validates Host and Origin. Keep it on the local machine.
 
-Register a repository on **Projects**, then choose a mode and enter an assignment on **Workspace**. **Dry run** validates local setup without calling either agent. When a mode is available for live execution, check the authorization box and select **Start execution**. Existing CLI runs are readable in **History**. Web-started runs can be monitored and cancelled from **Live execution**, including after reopening the tab.
+Studio opens to **Chat**. Use **New chat** to choose **General** or a registered project. A leading `@Codex`, `@Antigravity` or `@Team` overrides the visible recipient selector. Send authorizes one discussion call for a single agent. Team sends to Antigravity first and, if it completes successfully, to Codex with its proposal. The Team conversation uses up to two calls.
 
-The dashboard stores projects in the same ignored `projects.local.json` used by the CLI. Dashboard defaults and job state are under `.agentbridge-web\`. The storage settings accept optional subfolder names inside the ignored `runs\` and `worktrees\` directories. Verification commands must be explicitly configured with native executables and argument arrays. The web API rejects shell executables, direct Git commands, and inline interpreter evaluation. For Python, use a verifier such as `python.exe -B -m unittest` with an absolute executable path instead of the CLI demo’s inline Python command.
+General discussions use an empty temporary working directory. Project discussions add the registered project name, written instructions and model defaults. Agents receive a bounded excerpt of earlier Studio discussion messages. Discussion creates no Git worktree and authorizes no repository edits. Codex uses read-only mode with shell and web tools disabled through the existing adapter settings. Antigravity uses plan mode with native terminal sandboxing. Desktop-account file and credential access remains possible, and cancellation can miss detached processes.
+
+In a project chat, select **Engineering objective** to open the existing execution form with the project selected. Review the objective and enter your own acceptance criteria. The form shows registered paths and verification commands, models, review settings and invocation allowance. Select **Dry run** to preview setup, or explicitly authorize the live operation. Results and the next supported authorization appear in the chat. **Advanced execution** in the sidebar also opens the standalone form for all existing modes.
+
+Use **Activity** for the current run, **History** for previous runs, and **Technical details** beside a chat turn for its provider replies, usage, verification, findings, diffs and checkpoints. **Projects** supports managing, archiving and restoring registrations. Conversations can be renamed, archived and restored independently. Archive the retired expense-demo project there if it is still active in your installation. Its reference checkpoint is `4b1066f18549b778bc676a820de7e5f413aed099`.
+
+Studio stores thread metadata and ordered owner messages under `.agentbridge-web\conversations\`. Linked run artifacts carry the agent replies and controller events. Keep both directories to preserve chat history. Studio threads are separate from provider-native sessions. A lost response or browser refresh does not replay an accepted submission. An interrupted call remains subject to the engine’s existing recovery rules.
+
+Studio stores projects in the same ignored `projects.local.json` used by the CLI. Defaults and job state are under `.agentbridge-web\`. The storage settings accept optional subfolder names inside the ignored `runs\` and `worktrees\` directories. Verification commands must be explicitly configured with native executables and argument arrays. The web API rejects shell executables, direct Git commands, and inline interpreter evaluation. For Python, use a verifier such as `python.exe -B -m unittest` with an absolute executable path instead of the CLI demo’s inline Python command.
 
 The dashboard permits one active run and shares the live-execution lock with the CLI. It streams controller events and labels agent responses separately. A surviving worker continues across a browser or backend restart. A worker that stopped without a result is marked interrupted, and AgentBridge does not replay model calls. Cancellation uses the engine’s Windows process-tree termination. Programs that detach from that tree may survive forced termination.
 
+### Manual Studio check
+
+1. Start Studio and sign in. Create and rename a General chat, refresh the tab, then archive and restore it from the sidebar.
+2. Choose a registered disposable project and open a project chat. Check each recipient and verify that a leading mention changes the displayed recipient and call count. When ready to spend provider quota, send a short discussion question. Check the conversation, usage and raw reply in **Technical details**.
+3. Open **Engineering objective** from that chat. Enter a small objective and explicit acceptance criteria and run a dry run. For a separately authorized live run, inspect each proposed turn, scope and remaining allowance before using its inline authorization button.
+4. At mobile width, open the sidebar, return to the thread and check that messages and fenced code remain readable. Shift+Enter adds a new line on desktop. On touch layouts, use **Send**.
+
+### Roadmap
+
+| Version | Planned focus |
+| --- | --- |
+| v0.7 | AgentBridge Studio |
+| v0.8 | Communication efficiency and persistent provider sessions |
+| v0.9 | Shared project memory |
+| v0.10 | Private remote access |
+| v0.11 | Reduced human intervention within supported execution boundaries |
+| v1.0 | Practical personal AI engineering workspace |
+
+The virtual office remains on hold.
+
 ## Manager-assisted engineering
 
-Select **ASSISTED** in Workspace and choose a registered project. Put project-specific guidance in **Project instructions** and approved decisions or conventions in **Project memory**. Enter the objective and acceptance criteria, choose models, set a session invocation allowance, and allow local checkpoints. **Generate Manager plan** authorizes one Codex call. The controller validates task dependencies, allowed paths, criteria, verification references, models and the remaining invocation budget.
+Select **ASSISTED** in **Advanced execution** and choose a registered project. Put project-specific guidance in **Project instructions** and approved decisions or conventions in **Project memory**. Enter the objective and acceptance criteria, choose models, set a session invocation allowance, and allow local checkpoints. **Generate Manager plan** authorizes one Codex call. The controller validates task dependencies, allowed paths, criteria, verification references, models and the remaining invocation budget.
 
 The **Plan** tab shows the validated queue and the next eligible task. **Authorize this task** starts one bounded DEVELOP step with Antigravity implementation, configured verification, independent Codex review, and remediation when the remaining budget and review-cycle limit permit it. The last task authorization also covers final verification and one Codex assessment. The Run view shows conversations, provider usage, verification, review findings and local checkpoints. The **Acceptance** tab shows manual acceptance commands.
 
@@ -69,7 +97,7 @@ A completed `REVISION_REQUIRED` review can offer **Continue revision** after a c
 
 ## COLLABORATE
 
-COLLABORATE uses the same Git worktree, provider adapters, review policies and per-call journal as bounded development. In **Workspace**, register a project with allowed source paths and verification commands, enter the objective and acceptance criteria, and select the preferred models. Optionally set a total invocation ceiling or choose **Discuss with Codex first**. For a direct assignment, the first authorized turn goes to Antigravity for implementation. The agents can exchange proposals and criticism, and Codex independently reviews verified changes. There is no task graph, fixed review-cycle count or separate Manager assessment.
+COLLABORATE uses the same Git worktree, provider adapters, review policies and per-call journal as bounded development. Register a project with allowed source paths and verification commands in **Projects**. In **Advanced execution**, enter the objective and acceptance criteria, and select the preferred models. Optionally set a total invocation ceiling or choose **Discuss with Codex first**. For a direct assignment, the first authorized turn goes to Antigravity for implementation. The agents can exchange proposals and criticism, and Codex independently reviews verified changes. There is no task graph, fixed review-cycle count or separate Manager assessment.
 
 Live execution uses supervised desktop-account calls. The first authorization and each **Authorize** action covers one provider invocation. After an implementation turn, the controller checks the scope and runs the registered verification commands. A passing result goes to independent review. A failure goes to a discussion of the failure before another edit. Completion requires a nonempty scoped diff, passing verification, an independent approval covering every criterion, and a local checkpoint. Advisory findings can remain. Git worktrees, prompt restrictions and supervision provide no OS-level isolation. Review policy and provider permissions remain separate from reasoning roles. AUTONOMOUS still uses its own readiness gate.
 
@@ -93,7 +121,7 @@ Conversation is the default run view. The Plan tab shows Manager recommendations
 
 ### Isolation and recovery
 
-Start the dashboard with `.\start-web.ps1`. In **Workspace**, select **AUTONOMOUS** and check readiness under **Execution**. The trusted snapshot and Python verification paths passed offline tests. Live execution and resume stay blocked while access to provider credentials from agent-launched subprocesses remains unresolved. The dashboard supports dry runs and provider sign-in checks. See the [Windows isolation report](ISOLATION.md).
+Start the dashboard with `.\start-web.ps1`. In **Advanced execution**, select **AUTONOMOUS** and check readiness under **Execution**. The trusted snapshot and Python verification paths passed offline tests. Live execution and resume stay blocked while access to provider credentials from agent-launched subprocesses remains unresolved. The dashboard supports dry runs and provider sign-in checks. See the [Windows isolation report](ISOLATION.md).
 
 The [autonomous execution architecture](ARCHITECTURE.md) compares the restricted backend with desktop alternatives. To preview the desktop candidate, select **Native CLI candidate** under **Execution**, or use `--execution-backend native-cli` with the autonomous CLI dry run. See the [Native CLI policy and activation requirements](NATIVE_CLI.md).
 
@@ -134,13 +162,13 @@ class QueueTests(unittest.TestCase):
 py -3.12 .\agentbridge.py --mode autonomous --project autonomous-demo --projects .\projects.autonomous.example.json --git-executable $git --policy .\autonomous.policy.example.json --criteria "normalize trims and lowercases input." --dry-run "Implement queue normalization."
 ```
 
-To use the dashboard, register the same absolute repository path on **Projects**. Enter `.` as the working directory, both fixture files as allowed paths, and the absolute Python path followed by `-B`, `-m`, and `unittest` on separate argument lines. On **Workspace**, select **AUTONOMOUS**, enter the objective and criterion, confirm the target is disposable and authorize checkpoints in the policy, then select **Dry run**. The full implementation and remediation sequence can be tested with the mocked agents in `test_autonomous.py`.
+To use the dashboard, register the same absolute repository path on **Projects**. Enter `.` as the working directory, both fixture files as allowed paths, and the absolute Python path followed by `-B`, `-m`, and `unittest` on separate argument lines. In **Advanced execution**, select **AUTONOMOUS**, enter the objective and criterion, confirm the target is disposable and authorize checkpoints in the policy, then select **Dry run**. The full implementation and remediation sequence can be tested with the mocked agents in `test_autonomous.py`.
 
 Git worktrees isolate Git changes. Antigravity’s terminal sandbox does not establish filesystem confinement to the worktree, so use trusted, disposable targets without sensitive data. Verification commands run with the local account’s permissions. History contains sanitized logs. Large diff previews can be truncated in the dashboard, with the original artifact retained locally. Manual acceptance commands are available for copying.
 
 ### Review profiles
 
-Choose **Practical**, **Standard**, or **Strict** on Workspace, or pass `--review-profile PRACTICAL`, `--review-profile STANDARD`, or `--review-profile STRICT` through the CLI. Standard is the default. Every profile instructs Codex to respect explicit acceptance requirements and report genuine security defects. DEVELOP approval requires successful configured verification under every profile.
+Choose **Practical**, **Standard**, or **Strict** in **Advanced execution**, or pass `--review-profile PRACTICAL`, `--review-profile STANDARD`, or `--review-profile STRICT` through the CLI. Standard is the default. Every profile instructs Codex to respect explicit acceptance requirements and report genuine security defects. DEVELOP approval requires successful configured verification under every profile.
 
 ## Discuss
 

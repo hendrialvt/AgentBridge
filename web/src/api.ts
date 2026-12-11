@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 
 export const agents = { antigravity: 'Antigravity', codex: 'Codex' } as const
 export type Agent = keyof typeof agents
+export type Recipient = Agent | 'team'
+export const recipients = { ...agents, team: 'Team' } as const
 export type Mode = 'discuss' | 'develop' | 'audit' | 'autonomous' | 'assisted' | 'collaborate'
 export type Effort = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'
 export const efforts: Effort[] = ['minimal', 'low', 'medium', 'high', 'xhigh']
@@ -100,6 +102,12 @@ export type Detail = Run & {
   continuation?: { task: string; cycle: number; extra_invocations: number; invocation_limit: number } | null
   collaboration_offer?: CollaborationTurn | null
 }
+export type ThreadSummary = {
+  id: string; title: string; project: string | null; archived: boolean; created_at: string; updated_at: string
+}
+export type ThreadEntry = { request_id: string; run_id: string; time: string; text: string }
+  & ({ kind: 'discussion'; recipient: Recipient } | { kind: 'execution'; mode: Mode })
+export type Thread = ThreadSummary & { entries: ThreadEntry[] }
 export type UsageRow = { label: string; provider: Agent; invocations: number; usage: Counts }
 export type Usage = Record<'provider' | 'role' | 'model' | 'project' | 'day', UsageRow[]>
 export type Overview = { agents: Record<Agent, boolean>; active: Job | null; cli_active: boolean; recent: Run[]; usage: UsageRow[] }
@@ -114,6 +122,7 @@ export function outcomeLabel(mode: Mode, outcome?: string) {
     audit: 'Audit passed', autonomous: 'Implementation approved', assisted: 'Implementation approved', collaborate: 'Implementation approved' }[mode]
   if (outcome === 'awaiting_task') return 'Awaiting task authorization'
   if (outcome === 'objective_completed') return 'Objective completed'
+  if (outcome === 'discussion_completed') return 'Discussion completed'
   if (outcome === 'invocation_limit') return 'Invocation limit reached'
   if (outcome === 'insufficient_allowance') return 'Insufficient allowance for the next complete cycle'
   if (outcome === 'review_cycle_limit') return 'Review cycle limit reached'

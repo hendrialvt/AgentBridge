@@ -343,10 +343,10 @@ class AntigravityAdapter:
 
 
 class CodexAdapter:
-    def __init__(self, config, root, *, schema=None, no_tools=False):
+    def __init__(self, config, root, *, schema=None, no_tools=False, plain_text=False):
         self.config = config
         self.root = root
-        self.schema = schema if schema is not None else root / "review.schema.json"
+        self.schema = None if plain_text else schema if schema is not None else root / "review.schema.json"
         self.no_tools = no_tools
 
     def run(self, prompt, *, transport=None):
@@ -362,6 +362,8 @@ class CodexAdapter:
         if self.no_tools:
             command += ["--disable", "shell_tool", "--disable", "unified_exec", "--disable", "standalone_web_search",
                         "-c", "mcp_servers={}", "-c", 'web_search="disabled"']
-        command += ["--output-schema", str(self.schema), "-"]
+        if self.schema is not None:
+            command += ["--output-schema", str(self.schema)]
+        command.append("-")
         return invoke(command, self.root, self.config.timeout_seconds, parse_codex, prompt.encode("utf-8"),
                       transport=transport)

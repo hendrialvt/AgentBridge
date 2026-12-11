@@ -1,6 +1,25 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { acceptEvent, authorizeChange, safeInline, splitDiff } from '../src/conversation.ts'
+import { acceptEvent, authorizeChange, markdownBlocks, mentionRecipient, safeInline, splitDiff } from '../src/conversation.ts'
+
+test('only a leading supported mention changes the composer recipient', () => {
+  assert.equal(mentionRecipient('  @cOdEx review this'), 'codex')
+  assert.equal(mentionRecipient('@Antigravity\nExplore this'), 'antigravity')
+  assert.equal(mentionRecipient('@Team compare'), 'team')
+  assert.equal(mentionRecipient('CC @Team'), undefined)
+  assert.equal(mentionRecipient('@CodexOther'), undefined)
+})
+
+test('chat Markdown groups lists and keeps fenced code verbatim for copying', () => {
+  const message = '# Proposal\n\n- First\n- Second\n\n' + '```python\n  print("<img>")\n# literal\n```' +
+    '\n<script>alert(1)</script>'
+  assert.deepEqual(markdownBlocks(message), [
+    { kind: 'heading', value: 'Proposal' },
+    { kind: 'list', ordered: false, items: ['First', 'Second'] },
+    { kind: 'code', language: 'python', value: '  print("<img>")\n# literal' },
+    { kind: 'paragraph', value: '<script>alert(1)</script>' },
+  ])
+})
 
 test('reconnection and duplicate event IDs never move the cursor backwards', () => {
   let cursor = 0
