@@ -4,6 +4,7 @@ import { acceptEvent, authorizeChange, markdownBlocks, mentionRecipient, safeInl
 
 test('only a leading supported mention changes the composer recipient', () => {
   assert.equal(mentionRecipient('  @cOdEx review this'), 'codex')
+  assert.equal(mentionRecipient('@Codex, explain'), 'codex')
   assert.equal(mentionRecipient('@Antigravity\nExplore this'), 'antigravity')
   assert.equal(mentionRecipient('@Team compare'), 'team')
   assert.equal(mentionRecipient('CC @Team'), undefined)

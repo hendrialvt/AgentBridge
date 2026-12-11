@@ -124,7 +124,7 @@ function Dashboard({ signedOut }: { signedOut: () => void }) {
         <Button tone="quiet" aria-label={sidebarOpen ? 'Collapse sidebar' : 'Open sidebar'} aria-expanded={sidebarOpen}
           aria-controls="studio-sidebar" onClick={() => setSidebarOpen(open => !open)}><PanelLeft size={19} /></Button>
         <strong>{title}</strong></span>
-        <span className="top-version">v0.7</span></header>
+        <span className="top-version">v0.7.1</span></header>
       <main className={'content' + (route.page === 'chat' ? ' chat-content' : '')} id="main-content">{view}</main>
     </div>
   </div>

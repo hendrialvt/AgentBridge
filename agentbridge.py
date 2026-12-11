@@ -356,11 +356,11 @@ def workflow(task, config, history, dry_run=False, engineering=None, review_prof
     def studio_discussion():
         context = {"owner_message": task, "project_context": advisory["project_context"],
                    "recent_conversation": advisory["context"]}
-        with TemporaryDirectory(prefix="agentbridge-discussion-") as folder:
-            cwd = Path(folder)
-            for provider in DISCUSSION_RECIPIENTS[advisory["recipient"]]:
-                if CANCEL_REQUESTED.get() and CANCEL_REQUESTED.get()():
-                    raise KeyboardInterrupt
+        for provider in DISCUSSION_RECIPIENTS[advisory["recipient"]]:
+            if CANCEL_REQUESTED.get() and CANCEL_REQUESTED.get()():
+                raise KeyboardInterrupt
+            with TemporaryDirectory(prefix="agentbridge-discussion-") as folder:
+                cwd = Path(folder)
                 prompt = (
                     "Answer the owner's message as an engineering discussion partner. Use Markdown prose and code "
                     "examples as appropriate. Discuss proposed changes only. Do not use tools, run commands, read or "
@@ -372,6 +372,8 @@ def workflow(task, config, history, dry_run=False, engineering=None, review_prof
                         raise ProjectError("discussion_context_limit", "The discussion exceeds the Antigravity command-line allowance.")
                     adapter = AntigravityAdapter(config, cwd)
                 else:
+                    # Codex checks Git trust before starting even a tool-disabled discussion.
+                    Git(find_git()).run(cwd, "init", "--template=")
                     adapter = CodexAdapter(config, cwd, no_tools=True, plain_text=True)
                 response = call(provider, adapter, prompt, 1, role="partner")
                 if response.error:

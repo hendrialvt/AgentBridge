@@ -1,4 +1,4 @@
-# AgentBridge Studio v0.7
+# AgentBridge Studio v0.7.1
 
 AgentBridge Studio is a local conversational engineering workspace for Antigravity and Codex on Windows. AgentBridge is the engine behind discussions, scoped implementation, verification, independent review and local Git checkpoints. The original proof of concept remains in `bridge.ps1`.
 
@@ -21,7 +21,7 @@ Keep that file private. The browser uses an HTTP-only, same-site session cookie,
 
 Studio opens to **Chat**. Use **New chat** to choose **General** or a registered project. A leading `@Codex`, `@Antigravity` or `@Team` overrides the visible recipient selector. Send authorizes one discussion call for a single agent. Team sends to Antigravity first and, if it completes successfully, to Codex with its proposal. The Team conversation uses up to two calls.
 
-General discussions use an empty temporary working directory. Project discussions add the registered project name, written instructions and model defaults. Agents receive a bounded excerpt of earlier Studio discussion messages. Discussion creates no Git worktree and authorizes no repository edits. Codex uses read-only mode with shell and web tools disabled through the existing adapter settings. Antigravity uses plan mode with native terminal sandboxing. Desktop-account file and credential access remains possible, and cancellation can miss detached processes.
+General discussions use a temporary working directory with no project files. For Codex, Studio initializes an empty Git repository there to pass the CLI's working-directory check. Project discussions add the registered project name, written instructions and model defaults. Agents receive a bounded excerpt of earlier Studio discussion messages. Discussion creates no project worktree and authorizes no repository edits. Codex uses read-only mode with shell and web tools disabled through the existing adapter settings. Antigravity uses plan mode with native terminal sandboxing. Desktop-account file and credential access remains possible, and cancellation can miss detached processes.
 
 In a project chat, select **Engineering objective** to open the existing execution form with the project selected. Review the objective and enter your own acceptance criteria. The form shows registered paths and verification commands, models, review settings and invocation allowance. Select **Dry run** to preview setup, or explicitly authorize the live operation. Results and the next supported authorization appear in the chat. **Advanced execution** in the sidebar also opens the standalone form for all existing modes.
 

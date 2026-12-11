@@ -267,13 +267,20 @@ class ControlCenterTests(unittest.TestCase):
         self.agy.side_effect = REAL_ANTIGRAVITY_RUN
         self.codex.side_effect = REAL_CODEX_RUN
         calls = []
+        directories = set()
 
         def transport(argv, cwd, timeout, stdin):
-            self.assertEqual(list(cwd.iterdir()), [])
             self.assertNotEqual(cwd, self.root)
+            self.assertNotIn(cwd, directories)
+            directories.add(cwd)
             if stdin is not None:
+                git = Git(find_git())
+                self.assertEqual(git.text(cwd, "rev-parse", "--is-inside-work-tree"), "true")
+                self.assertTrue(git.clean(cwd))
+                self.assertEqual([path.name for path in cwd.iterdir()], [".git"])
                 self.assertIn("read-only", argv)
                 self.assertIn("shell_tool", argv)
+                self.assertNotIn("--skip-git-repo-check", argv)
                 self.assertNotIn("--output-schema", argv)
                 prompt = stdin.decode("utf-8")
                 output = "\n".join(json.dumps(event) for event in [
@@ -282,6 +289,7 @@ class ControlCenterTests(unittest.TestCase):
                 ])
                 calls.append("codex")
             else:
+                self.assertEqual(list(cwd.iterdir()), [])
                 self.assertIn("plan", argv)
                 self.assertIn("--sandbox", argv)
                 self.assertNotIn("--conversation", argv)
@@ -292,12 +300,12 @@ class ControlCenterTests(unittest.TestCase):
             self.assertIn("queue design", prompt)
             self.assertNotIn("unused", prompt)
             if len(calls) > 1:
-                self.assertIn("Skip repository edits", prompt)
+                self.assertIn("skip repository edits", prompt)
             return Response(exit_code=0), output.encode("utf-8"), b""
 
         with patch("bridge_adapters.run_process", side_effect=transport):
             for index, (message, recipient) in enumerate([
-                ("@Codex Skip repository edits", "antigravity"),
+                ("@Codex, explain how to skip repository edits", "antigravity"),
                 ("Tell me more", "antigravity"),
                 ("@Team Compare approaches", "codex"),
             ], 1):
@@ -305,6 +313,8 @@ class ControlCenterTests(unittest.TestCase):
                 response = self.client.post(path, headers=MUTATION, json=request)
                 self.assertEqual(response.status_code, 202, response.text)
                 entry = response.json()
+                if index == 1:
+                    self.assertEqual(entry["text"], "explain how to skip repository edits")
                 self.assertEqual(self.client.post(path, headers=MUTATION, json=request).json(), entry)
                 self.assertEqual(self.client.post(path, headers=MUTATION,
                                                  json=request | {"message": "Changed"}).status_code, 400)
@@ -326,6 +336,39 @@ class ControlCenterTests(unittest.TestCase):
                     self.assertNotIn("id: 1\n", events)
         self.assertEqual(calls, ["codex", "antigravity", "antigravity", "codex"])
         self.assertEqual(self.launch.call_count, 3)
+
+    def test_studio_codex_failure_records_sanitized_diagnostics(self):
+        self.sign_in()
+        thread = self.client.post("/api/conversations", headers=MUTATION, json={"title": "Local discussion"}).json()
+        entry = self.client.post(f"/api/conversations/{thread['id']}/messages", headers=MUTATION, json={
+            "request_id": "d" * 32, "message": "@Codex, explain", "recipient": "antigravity",
+        }).json()
+        self.codex.side_effect = REAL_CODEX_RUN
+        cli_error = "Not inside a trusted directory and --skip-git-repo-check was not specified."
+        stderr = (cli_error + "\nAuthorization: Bearer synthetic-private-stderr").encode()
+        stdout = b'{"type":"item.completed","item":{"type":"agent_message","text":"API_KEY=synthetic-private-stdout"}}\n'
+        with patch("bridge_adapters.run_process", return_value=(Response(exit_code=1), stdout, stderr)) as transport:
+            run_worker(self.root, entry["run_id"])
+        transport.assert_called_once()
+        self.agy.assert_not_called()
+        base = f"/api/runs/{entry['run_id']}"
+        artifact = self.client.get(base + "/artifacts/01-codex.json").json()
+        self.assertEqual(artifact["exit_code"], 1)
+        self.assertIsNone(artifact["text"])
+        self.assertIsNone(artifact["usage"]["input_tokens"])
+        self.assertIn(cli_error, artifact["diagnostics"]["stderr"])
+        self.assertNotIn("synthetic-private", json.dumps(artifact))
+        argv, cwd, _, stdin = transport.call_args.args
+        self.assertEqual(artifact["diagnostics"]["argv"], argv)
+        self.assertEqual(artifact["diagnostics"]["cwd"], str(cwd))
+        self.assertNotIn("explain", json.dumps(artifact["diagnostics"]))
+        self.assertIn(b'"owner_message": "explain"', stdin)
+        details = self.client.get(base).json()
+        failed = next(message for message in details["conversation"] if message["participant"] == "codex")
+        self.assertEqual(failed["exit_code"], 1)
+        self.assertIsNone(failed["text"])
+        self.assertIn("Codex rejected the working directory", failed["error"]["message"])
+        self.assertEqual(details["result"]["invocations"], 1)
 
     def test_studio_thread_lifecycle_and_archive_survive_server_restart(self):
         self.assertEqual(self.client.get("/api/conversations").status_code, 401)

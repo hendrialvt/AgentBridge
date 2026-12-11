@@ -210,7 +210,8 @@ def run_process(command, cwd, timeout, stdin=None, env=None, *, output_limit=Non
     return result, stdout, stderr
 
 
-def invoke(command, cwd, timeout, parser, stdin=None, *, transport=None, diagnose_antigravity=False):
+def invoke(command, cwd, timeout, parser, stdin=None, *, transport=None, diagnose_antigravity=False,
+           diagnose_codex=False):
     result, stdout, stderr = (transport or run_process)(command, cwd, timeout, stdin)
     diagnostic = stderr.decode("utf-8", errors="replace")
 
@@ -218,7 +219,16 @@ def invoke(command, cwd, timeout, parser, stdin=None, *, transport=None, diagnos
         if diagnose_antigravity and TOOL_DENIAL.search(diagnostic):
             result.fail("permission_denied", "Antigravity reported a tool permission denial. See the agent diagnostics.")
         else:
-            result.fail(failure_kind(diagnostic), default_message)
+            kind = failure_kind(diagnostic)
+            if diagnose_codex:
+                default_message = {
+                    "authentication_failed": "Codex sign-in failed. Check the configured CLI with codex login status.",
+                    "quota_exhausted": "Codex reported a usage limit. Check your allowance before sending again.",
+                    "execution_failed": "Codex did not complete the turn. Open Technical details for the CLI error.",
+                }.get(kind, default_message)
+                if "Not inside a trusted directory and --skip-git-repo-check was not specified." in diagnostic:
+                    default_message = "Codex rejected the working directory. Check Git setup in Technical details."
+            result.fail(kind, default_message)
 
     try:
         failure = parser(stdout.decode("utf-8-sig"), result)
@@ -247,11 +257,13 @@ def invoke(command, cwd, timeout, parser, stdin=None, *, transport=None, diagnos
         report_failure("The CLI reported an unsuccessful response.")
     if result.error is None and result.exit_code != 0:
         report_failure("The CLI reported failure. See its exit code in the run history.")
-    if diagnose_antigravity and result.error:
+    if result.error and (diagnose_antigravity or diagnose_codex):
         # History.write redacts and bounds the streams before persisting them.
         result.diagnostics = {"cwd": str(cwd), "argv": command,
                               "stdout": stdout.decode("utf-8", errors="replace"),
                               "stderr": stderr.decode("utf-8", errors="replace")}
+        if diagnose_codex:
+            result.text = None
     return result
 
 
@@ -366,4 +378,4 @@ class CodexAdapter:
             command += ["--output-schema", str(self.schema)]
         command.append("-")
         return invoke(command, self.root, self.config.timeout_seconds, parse_codex, prompt.encode("utf-8"),
-                      transport=transport)
+                      transport=transport, diagnose_codex=True)

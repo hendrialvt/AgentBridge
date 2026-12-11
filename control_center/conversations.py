@@ -12,7 +12,7 @@ from control_center.storage import read_json, write_json
 
 
 IDENTIFIER = re.compile(r"[a-f0-9]{32}")
-MENTION = re.compile(r"^@(\w+)\b\s*", re.IGNORECASE)
+MENTION = re.compile(r"^@(\w+)\b\s*,?\s*", re.IGNORECASE)
 
 
 def owner_text(value):

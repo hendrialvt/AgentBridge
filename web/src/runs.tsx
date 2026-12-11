@@ -121,7 +121,7 @@ function Timeline({ events }: { events: RecordedEvent[] }) {
 type Finding = { severity: string; blocking: boolean; blocking_basis?: string; description: string; recommended_correction: string }
 type Review = { verdict: string; summary: string; findings: Finding[] }
 type Verification = { argv: string[]; cwd: string; exit_code: number | null; duration_seconds: number; stdout: string; stderr: string; error?: { message: string } }
-type AgentRecord = { text?: string | null; error?: { message: string }; duration_seconds?: number; usage?: Counts;
+type AgentRecord = { text?: string | null; error?: { message: string }; exit_code?: number | null; duration_seconds?: number; usage?: Counts;
   diagnostics?: { cwd: string; argv: string[]; stdout: string; stderr: string; truncated: boolean } }
 type Change = { path: string; kinds: string[]; allowed: boolean }
 
@@ -176,9 +176,9 @@ function Artifact({ id, name }: { id: string; name: string }) {
   }
   const agent = data as AgentRecord
   return <div className="artifact-body stack">
-    <p className="muted">Agent response · {agent.duration_seconds ?? 'Unknown'} s</p>
+    <p className="muted">{agent.error ? 'Invocation failed' : 'Agent response'} · Exit code {agent.exit_code ?? 'unknown'} · {agent.duration_seconds ?? 'Unknown'} s</p>
     {agent.error && <ErrorText>{agent.error.message}</ErrorText>}
-    {agent.text ? <p className="agent-copy">{agent.text}</p> : <p className="muted">No final response recorded.</p>}
+    {!agent.error && agent.text ? <p className="agent-copy">{agent.text}</p> : <p className="muted">No final response recorded.</p>}
     <TokenList usage={agent.usage} />
     {agent.diagnostics && <details>
       <summary>Sanitized CLI diagnostics</summary>
@@ -242,6 +242,7 @@ export function SafeMessage({ text }: { text: string }) {
 }
 
 function messageContent(message: Message): { text?: string | null; findings?: Finding[] } {
+  if (message.error && message.participant !== 'controller') return {}
   const plain = { text: message.text }
   if (!message.text || message.participant === 'owner' || message.participant === 'controller') return plain
   try {
@@ -268,10 +269,10 @@ function Conversation({ messages, running, embedded }: { messages: Message[]; ru
         message.cycle ? 'Cycle ' + message.cycle : null, message.duration_seconds != null ? message.duration_seconds + ' s' : null]
         .filter(Boolean).join(' · ')
       return <li key={message.id} className={'conversation-item participant-' + message.participant}>
-        <header><strong>{participants[message.participant]}</strong>{message.model && <code>{message.model}</code>}
+        <header><strong>{participants[message.participant]}{message.error && !controller ? ' invocation failed' : ''}</strong>{message.model && <code>{message.model}</code>}
           {message.role && message.role !== 'manager' && <span>{message.role}</span>}<time>{displayTime(message.time)}</time></header>
         {controller && <p>{label}</p>}{note && <p className="muted">{note}</p>}
-        {text && <SafeMessage text={text} />}
+        {text && !message.error && <SafeMessage text={text} />}
         {findings?.length ? <ul className="criteria-list">{findings.map((finding, index) =>
           <li key={index}><strong>{finding.blocking ? 'Blocking' : 'Advisory'}</strong> · {finding.description}</li>)}</ul> : null}
         {message.error && <p className="warning-text">{message.error.message}</p>}
@@ -369,6 +370,7 @@ export function RunPage({ id, live, back, reuse, embedded }: {
   const [ownerInstruction, setOwnerInstruction] = useState('')
   const [newCeiling, setNewCeiling] = useState('')
   const [revision, setRevision] = useState(0)
+  const [showTechnical, setShowTechnical] = useState(false)
   const submitting = useRef(false)
   const [clock, setClock] = useState(Date.now())
   useEffect(() => {
@@ -541,7 +543,8 @@ export function RunPage({ id, live, back, reuse, embedded }: {
         <p className="muted">{embedded.project} · {remaining ?? 'Unknown'} calls remaining. The registered worktree scope applies.
           Desktop-account tools can access files outside that scope.</p>
         <SessionPlan detail={detail} authorize={task => void authorize(task)} submitting={authorizing} /></details>}
-      <details className="technical-link"><summary>Technical details</summary>
+      <details className="technical-link" onToggle={event => setShowTechnical(event.currentTarget.open)}><summary>Technical details</summary>
+        {showTechnical && agentRecords.length > 0 && <ArtifactGroup id={id} title="Provider invocations" files={agentRecords} />}
         <a href={'#live/' + id}>Open activity, raw responses and execution evidence</a>
       </details>
     </section>
