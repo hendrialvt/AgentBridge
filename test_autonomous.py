@@ -234,9 +234,9 @@ class AutonomousTests(unittest.TestCase):
         self.stub_codex(plan(item("first", "feature1.py", "A1")), ["REVISION_REQUIRED"])
         self.implement.side_effect = self.enable
         result = self.session(["First"], max_invocations=4).run()
-        self.assertEqual(result["outcome"], "invocation_limit")
+        self.assertEqual(result["outcome"], "insufficient_allowance")
         self.assertEqual(result["invocations"], 3)
-        self.assertEqual(self.journal()["tasks"]["first"]["status"], "blocked")
+        self.assertEqual(self.journal()["tasks"]["first"]["status"], "revision_required")
         self.assertEqual(self.git.text(Path(result["worktree"]), "rev-parse", "HEAD"), self.baseline)
 
     def test_failed_verification_never_launches_reviewer(self):

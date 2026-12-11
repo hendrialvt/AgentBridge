@@ -37,7 +37,7 @@ export type Job = {
   outcome?: string; message?: string
 }
 export type RunResult = {
-  outcome?: string; final_verdict?: string | null; invocations?: number; remaining_invocations?: number
+  outcome?: string; final_verdict?: string | null; latest_review?: string | null; invocations?: number; remaining_invocations?: number
   usage?: Record<Agent, Counts>; worktree?: string; starting_commit?: string; branch?: string
   error?: { kind: string; message: string } | null
 }
@@ -62,7 +62,7 @@ export type Session = {
   objective: string; criteria: Record<string, string>; policy: Policy; checkpoint: string | null
   plan: { summary: string; disposition: string; tasks: {
     id: string; title: string; description: string; dependencies: string[]; criteria: string[]; paths: string[]
-    model: string; effort: Effort; profile: string; effective_profile: string
+    model: string; effort: Effort; profile: string; effective_profile: string; review_profile_reason?: string
   }[] } | null
   tasks: Record<string, { status: string; baseline?: string; checkpoint?: string; reason?: string }>
   calls: { ordinal: number; role: string; provider: Agent; model: string; status: string; task?: string; usage?: Counts }[]
@@ -86,6 +86,7 @@ export type Detail = Run & {
   project_details?: { starting_commit?: string; worktree?: string; branch?: string }
   acceptance?: Acceptance
   can_repair_plan?: boolean
+  continuation?: { task: string; cycle: number; extra_invocations: number; invocation_limit: number } | null
 }
 export type UsageRow = { label: string; provider: Agent; invocations: number; usage: Counts }
 export type Usage = Record<'provider' | 'role' | 'model' | 'project' | 'day', UsageRow[]>
@@ -102,6 +103,12 @@ export function outcomeLabel(mode: Mode, outcome?: string) {
   if (outcome === 'awaiting_task') return 'Awaiting task authorization'
   if (outcome === 'objective_completed') return 'Objective completed'
   if (outcome === 'invocation_limit') return 'Invocation limit reached'
+  if (outcome === 'insufficient_allowance') return 'Insufficient allowance for the next complete cycle'
+  if (outcome === 'review_cycle_limit') return 'Review cycle limit reached'
+  if (outcome === 'revision_required') return 'Revision required'
+  if (outcome === 'verification_failed') return 'Verification failed'
+  if (['execution_failed', 'malformed_output', 'permission_denied', 'authentication_failed', 'quota_exhausted', 'timeout'].includes(outcome || ''))
+    return 'Provider execution failed'
   return outcome || 'unfinished'
 }
 

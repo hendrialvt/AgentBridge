@@ -20,7 +20,7 @@ RUN_ID = re.compile(r"\d{8}T\d{6}Z-[a-f0-9]{32}")
 LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 ARTIFACT = re.compile(
     r"(?:assignment|config|result|project|acceptance|session|"
-    r"(?:review|verification)-(?:[a-z][a-z0-9-]{0,23}-[12]|[12]|objective)|"
+    r"(?:review|verification)-(?:[a-z][a-z0-9-]{0,23}-[1-9][0-9]?|[1-9][0-9]?|objective)|"
     r"(?:0[1-9]|1[0-9]|2[0-6])-(?:antigravity|codex)|changes-[a-z0-9-]{1,70})\.json|"
     r"(?:staged-)?diff-[a-z0-9-]{1,70}\.patch|snapshot-[a-f0-9]{32}\.(?:json|patch)|events\.jsonl"
 )
@@ -213,6 +213,14 @@ class RunHistory:
         assignment = self.optional(folder, "assignment.json", {})
         events = self.optional(folder, "events.jsonl", [])
         session = self.optional(folder, "session.json", None)
+        latest = next((event for event in reversed(events) if event.get("event") == "review_validated"), {})
+        if latest:
+            result = result | {"latest_review": latest["verdict"]}
+            if (result.get("outcome") == "invocation_limit" and session and latest["verdict"] == "REVISION_REQUIRED"
+                    and result.get("remaining_invocations", 0) > 0):
+                reason = ("review_cycle_limit" if latest.get("cycle", 0) >= session["policy"]["max_cycles"]
+                          else "insufficient_allowance")
+                result = result | {"outcome": reason}
         return {
             "id": folder.name, "config": config, "result": result, "project": project.get("name"),
             "mode": config.get("mode", "discuss"), "assignment": assignment.get("assignment", ""),

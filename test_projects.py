@@ -154,7 +154,7 @@ class ProjectTests(unittest.TestCase):
     def test_develop_invocation_limit(self):
         self.codex.return_value = verdict("REVISION_REQUIRED")
         outcome = self.run_project(cycles=2)
-        self.assertEqual(outcome["outcome"], "invocation_limit")
+        self.assertEqual(outcome["outcome"], "review_cycle_limit")
         self.assertEqual(outcome["invocations"], 4)
 
     def test_audit_read_only_one_call_compares_requested_base(self):

@@ -22,9 +22,9 @@ MAX_REVIEW_CYCLES = 2
 MAX_INVOCATIONS = 4
 DIAGNOSTIC_LIMIT = 64 * 1024
 REVIEW_PROFILES = {
-    "PRACTICAL": "Focus on explicit requirements, normal inputs, common edge cases, and meaningful regressions.",
-    "STANDARD": "Evaluate correctness, maintainability, reliability, applicable security, and realistic failures.",
-    "STRICT": "Consider adversarial inputs, concurrency, races, transaction integrity, crash recovery, and relevant security boundaries.",
+    "PRACTICAL": "Block material correctness or reliability defects on normal, supported use cases.",
+    "STANDARD": "Also block material correctness or reliability defects on realistic edge cases, including plausible data loss.",
+    "STRICT": "Also block consequential adversarial, concurrency and transaction-integrity edge cases in scope.",
 }
 AGENTS = ("antigravity", "codex")
 ANTIGRAVITY_LIMITATION = (
@@ -131,19 +131,21 @@ def validate_review(text):
     if not nonempty(review["summary"]) or not isinstance(review["findings"], list):
         raise ValueError("Invalid review summary or findings.")
     for finding in review["findings"]:
-        if not isinstance(finding, dict) or finding.keys() != {
-            "severity", "blocking", "description", "recommended_correction",
-        }:
+        required = {"severity", "blocking", "description", "recommended_correction"}
+        if not isinstance(finding, dict) or not required <= finding.keys() <= required | {"blocking_basis"}:
             raise ValueError("Invalid finding fields.")
         if (
             finding["severity"] not in ("LOW", "MEDIUM", "HIGH", "CRITICAL")
             or type(finding["blocking"]) is not bool
             or not nonempty(finding["description"])
             or not nonempty(finding["recommended_correction"])
+            or ("blocking_basis" in finding and not nonempty(finding["blocking_basis"]))
         ):
             raise ValueError("Invalid finding values.")
     if review["verdict"] == "APPROVE" and any(finding["blocking"] for finding in review["findings"]):
         raise ValueError("An approval cannot contain blocking findings.")
+    if review["verdict"] == "REVISION_REQUIRED" and not any(finding["blocking"] for finding in review["findings"]):
+        raise ValueError("A revision requires a blocking finding.")
     return review
 
 
@@ -209,8 +211,12 @@ def review_guidance_for(review_profile):
         raise ValueError("Invalid review profile.")
     return (
         f"Owner-selected review profile: {review_profile}. {REVIEW_PROFILES[review_profile]} "
-        "Respect all explicit acceptance requirements and report genuine security defects at any profile. "
-        "Never approve failed required verification. "
+        "At every profile, block explicit acceptance violations and actionable security vulnerabilities in scope. "
+        "Severity describes impact and does not determine blocking. For every blocking finding, give the exact "
+        "affected owner criterion ID when available, or name the applicable review-policy rule in blocking_basis; "
+        "explain the concrete failure and impact in description. Use 'advisory' for nonblocking findings. "
+        "Minor edge cases without material impact and optional improvements are advisory. Approve when only "
+        "advisories remain and all requirements and verification pass. Never approve failed required verification. "
     )
 
 
@@ -460,7 +466,8 @@ def main(argv=None):
     if result["error"] and result["error"]["kind"] == "cancelled":
         return 130
     return {"approved": 0, "dry_run": 0, "error": 1, "blocked": 3,
-            "invocation_limit": 4, "audit_findings": 4, "objective_completed": 0}[result["outcome"]]
+            "invocation_limit": 4, "review_cycle_limit": 4, "insufficient_allowance": 4,
+            "audit_findings": 4, "objective_completed": 0}[result["outcome"]]
 
 
 if __name__ == "__main__":

@@ -267,7 +267,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_missing_token_information_in_a_later_cycle_keeps_total_unknown(self):
         outcome = self.run_workflow(
-            process(agy(usage={"total_tokens": 12})), process(codex("REVISION_REQUIRED")),
+            process(agy(usage={"total_tokens": 12})), process(codex("REVISION_REQUIRED", findings=[FINDING])),
             process(agy()), process(codex(usage={"output_tokens": 2})), cycles=2,
         )
         self.assertIsNone(outcome["usage"]["antigravity"]["total_tokens"])

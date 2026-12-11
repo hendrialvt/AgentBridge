@@ -55,6 +55,10 @@ If an authorization is interrupted before its task starts, authorize the eligibl
 
 An Antigravity `SUCCESS` envelope needs a nonempty final response before the controller can verify and review edits. The **Agents** tab shows sanitized stdout, stderr, working directory and command arguments for failed standalone Antigravity calls recorded by this version. A headless permission denial can leave a blank response and exit zero. Inspect the recorded Git diff before deciding how to proceed. An uncertain task remains charged and is ineligible for authorization, even if its worktree is clean.
 
+The Plan tab explains the effective review profile before task authorization. Reviewers block explicit acceptance violations and actionable security vulnerabilities at every profile. PRACTICAL focuses on material defects in normal use. STANDARD includes material failures in realistic edge cases. STRICT adds consequential adversarial, concurrency and transaction cases. Severity describes impact. The independent reviewer records the criterion or policy reason for blocking, and findings that are only advisory permit approval.
+
+A completed `REVISION_REQUIRED` review can offer **Continue revision** after a cycle or allowance stop. This authorizes one new cycle and displays the exact increase, if any, to preserve a final assessment reservation. The controller checks the saved branch, checkpoint, authorized paths and exact reviewed diff before starting. The continuation reuses the previous findings and saved review profile, and all prior calls remain charged. A changed worktree or an uncertain call blocks continuation. The dashboard shows the latest review verdict separately from the eventual objective assessment.
+
 ### First supervised disposable-project demonstration
 
 1. Run `.\setup-web.ps1` when dependencies or the frontend build need setup, then run `.\start-web.ps1` from the checkout. Sign in at `http://127.0.0.1:8765`.

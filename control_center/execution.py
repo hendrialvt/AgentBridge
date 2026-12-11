@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from agentbridge import Config, History, ROOT, utc_now, workflow
 from bridge_adapters import CANCEL_REQUESTED, child_env
-from bridge_assisted import AssistedSession, can_repair_plan, prepare_assisted, require_task
+from bridge_assisted import AssistedSession, can_repair_plan, continuation_offer, prepare_assisted, require_task
 from bridge_autonomous import AutonomousSession, prepare_autonomous
 from bridge_backend import DEFAULT_BACKEND, execution_binding, select_backend, validate_execution
 from bridge_isolation import isolation_readiness
@@ -193,7 +193,7 @@ class ExecutionManager:
     def authorize_plan_repair(self, run_id):
         return self.authorize_assisted_step(run_id)
 
-    def authorize_assisted_step(self, run_id, *, task_id=None):
+    def authorize_assisted_step(self, run_id, *, task_id=None, continuation=None):
         with self.lock:
             if self.active() or self.engine_busy():
                 raise BusyError("An AgentBridge run is already active.")
@@ -205,8 +205,14 @@ class ExecutionManager:
                 if not available:
                     raise BusyError("The previous session step is still closing.")
                 logged = RunHistory(self.root)
-                journal = logged.artifact(logged.locate(run_id), "session.json")
-                if task_id is None:
+                run = logged.locate(run_id)
+                journal = logged.artifact(run, "session.json")
+                approval = None
+                if continuation is not None:
+                    approval = continuation_offer(journal, lambda name: logged.optional(run, name, None))
+                    if not approval or any(approval.get(key) != value for key, value in continuation.items()):
+                        raise BusyError("The reviewed task or the proposed continuation limits changed.")
+                elif task_id is None:
                     if not can_repair_plan(journal):
                         raise BusyError("No rejected Manager plan is eligible for repair.")
                 else:
@@ -215,7 +221,9 @@ class ExecutionManager:
                 safe_path(marker)
                 marker.unlink(missing_ok=True)
                 queued = {key: value for key, value in state.items() if key not in ("ended", "outcome", "message")}
-                queued.update(status="queued", assisted_task=task_id, assisted_repair=task_id is None, resumed_at=utc_now())
+                queued.update(status="queued", assisted_task=task_id,
+                              assisted_repair=task_id is None and approval is None,
+                              assisted_continuation=approval, resumed_at=utc_now())
                 write_json(folder / "state.json", queued)
                 write_json(self.private / "active.json", {"id": run_id})
             try:
@@ -290,7 +298,8 @@ def run_worker(root, run_id):
                 config.validate()
                 task_id = state.get("assisted_task") if payload["mode"] == "assisted" else None
                 repair = payload["mode"] == "assisted" and state.get("assisted_repair") is True
-                resume = state.get("resume_requested", False) or task_id is not None or repair
+                continuation = state.get("assisted_continuation") if payload["mode"] == "assisted" else None
+                resume = state.get("resume_requested", False) or task_id is not None or repair or bool(continuation)
                 history = History(history_root, run_id, reuse=resume)
                 engineering = None
                 if payload.get("project_config") is not None:
@@ -312,7 +321,8 @@ def run_worker(root, run_id):
                 elif payload["mode"] == "assisted":
                     policy = prepare_assisted(engineering.project, payload["assignment"], payload["criteria"], payload["policy"])
                     session = AssistedSession(root, engineering, config, payload["assignment"], payload["criteria"], policy)
-                    result = session.run(dry_run=payload["dry_run"], task_id=task_id, repair=repair)
+                    result = session.run(dry_run=payload["dry_run"], task_id=task_id, repair=repair,
+                                         continuation=continuation)
                 else:
                     result = workflow(payload["assignment"], config, history, dry_run=payload["dry_run"],
                                       engineering=engineering, review_profile=payload["review_profile"])

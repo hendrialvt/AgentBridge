@@ -9,9 +9,10 @@ from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
-from agentbridge import History, ROOT
+from agentbridge import History, ROOT, REVIEW_PROFILES, validate_review
 from bridge_adapters import AntigravityAdapter, CANCEL_REQUESTED, Response, run_process
-from bridge_assisted import can_repair_plan
+from bridge_assisted import can_repair_plan, continuation_offer
+from bridge_plan import review_selection
 from bridge_autonomous import Policy, eligible_task, validate_plan
 from bridge_lock import Lease
 from bridge_projects import Git, Project, find_git
@@ -194,6 +195,92 @@ class ControlCenterTests(unittest.TestCase):
         self.assertIn("verification-first-2.json", final["artifacts"])
         self.assertEqual(git.text(target, "rev-parse", "HEAD"), head)
         self.assertTrue(git.clean(target))
+
+    def test_expense_review_profile_and_saved_continuation_limits(self):
+        saved = read_json(ROOT / "test_fixtures" / "expense-review-limit.json")
+        task = saved["plan"]["tasks"][0]
+        policy = Policy.load(saved["policy"], require_disposable=False)
+        def selection(candidate):
+            return review_selection(candidate, policy, tuple(REVIEW_PROFILES), saved["criteria"], saved["objective"])
+        self.assertEqual(task["effective_profile"], "STRICT")
+        self.assertEqual(selection(task)["effective_profile"], "STANDARD")
+        self.assertIn("Owner minimum STANDARD", selection(task)["review_profile_reason"])
+        self.assertIn("security-critical", selection(task | {"security_critical": True})["review_profile_reason"])
+        genuine = selection(task | {"title": "Implement authentication checks"})
+        self.assertEqual(genuine["effective_profile"], "STRICT")
+        self.assertIn("authentication", genuine["review_profile_reason"])
+        self.assertEqual(selection(task | {"title": "Implement permission escalation controls"})["effective_profile"], "STRICT")
+
+        def load(name):
+            return (saved["reviews"][-1] if name == "review-expense-tracker-2.json" else
+                    [{"exit_code": 0, "error": None}] if name == "verification-expense-tracker-2.json" else None)
+        offer = continuation_offer(saved, load)
+        self.assertEqual(offer, {"task": "expense-tracker", "cycle": 3, "extra_invocations": 1, "invocation_limit": 8})
+        advisory = saved["reviews"][-1]["findings"][1] | {"blocking": False, "blocking_basis": "advisory"}
+        review = {"summary": "Only an advisory remains.", "verdict": "APPROVE", "findings": [advisory]}
+        self.assertEqual(validate_review(json.dumps(review))["verdict"], "APPROVE")
+        with self.assertRaisesRegex(ValueError, "blocking finding"):
+            validate_review(json.dumps(review | {"verdict": "REVISION_REQUIRED"}))
+
+    def test_assisted_continues_reviewed_revision_with_explicit_increase(self):
+        self.sign_in()
+        target, git, data = self.create_project(disposable=True)
+        pinned = git.text(target, "rev-parse", "HEAD")
+        self.assertEqual(self.client.put("/api/projects/fixture", headers=MUTATION, json=data).status_code, 200)
+        saved = read_json(ROOT / "test_fixtures" / "expense-review-limit.json")
+        task = item("expense-tracker", "queue_demo.py", "A1")
+        self.codex.side_effect = [response(plan(task)), *map(response, saved["reviews"]),
+                                  response({"verdict": "APPROVE", "summary": "Checked", "findings": []}),
+                                  response({"verdict": "COMPLETE", "summary": "Complete", "criteria_met": ["A1"],
+                                            "blockers": [], "recommendations": []})]
+        edits = iter([b"value = 1\n", b"# second version\nvalue = 1\n", b"# third version\nvalue = 1\n"])
+
+        def implement(adapter, prompt):
+            source = adapter.root / "queue_demo.py"
+            if self.agy.call_count == 3:
+                self.assertIn("second version", source.read_text())
+                self.assertIn("duplicate key", prompt)
+            source.write_bytes(next(edits))
+            return response("Edited fixture.")
+
+        self.agy.side_effect = implement
+        submitted = self.submit(mode="assisted", project="fixture", authorized=True, dry_run=False,
+                               criteria=["Set the default"], policy=AUTHORITY | {"max_invocations": 7})
+        self.assertEqual(submitted.status_code, 202, submitted.text)
+        run_id = submitted.json()["id"]
+        path = "/api/runs/" + run_id
+        run_worker(self.root, run_id)
+        first = {"task": task["id"], "authorized": True}
+        self.assertEqual(self.client.post(path + "/tasks/authorize", headers=MUTATION, json=first).status_code, 202)
+        run_worker(self.root, run_id)
+        stopped = self.client.get(path).json()
+        self.assertEqual(stopped["result"]["outcome"], "review_cycle_limit")
+        self.assertEqual(stopped["result"]["latest_review"], "REVISION_REQUIRED")
+        self.assertEqual(stopped["result"]["remaining_invocations"], 2)
+        offer = stopped["continuation"]
+        continuation = path + "/tasks/continue"
+        self.assertEqual(self.client.post(continuation, headers=MUTATION, json=offer | {"authorized": False}).status_code, 403)
+        self.assertEqual(self.client.post(continuation, headers=MUTATION,
+                          json=offer | {"authorized": True, "extra_invocations": 0}).status_code, 409)
+        journal_path = self.root / "runs" / run_id / "session.json"
+        journal = read_json(journal_path)
+        uncertain = {**journal, "calls": [*journal["calls"][:-1], journal["calls"][-1] | {"status": "uncertain"}]}
+        write_json(journal_path, uncertain)
+        self.assertEqual(self.client.post(continuation, headers=MUTATION, json=offer | {"authorized": True}).status_code, 409)
+        write_json(journal_path, journal)
+        authorized = self.client.post(continuation, headers=MUTATION, json=offer | {"authorized": True})
+        self.assertEqual(authorized.status_code, 202, authorized.text)
+        run_worker(self.root, run_id)
+        final = self.client.get(path).json()
+        self.assertEqual(final["result"]["outcome"], "objective_completed", final["result"])
+        self.assertEqual(final["result"]["invocations"], 8)
+        self.assertEqual(final["result"]["invocation_limit"], 8)
+        self.assertEqual(final["result"]["usage"]["antigravity"]["input_tokens"], 30)
+        self.assertEqual(final["session"]["policy"]["max_invocations"], 7)
+        self.assertEqual(final["session"]["continuations"], [offer])
+        self.assertIn("review-expense-tracker-3.json", final["artifacts"])
+        self.assertEqual(self.codex.call_count, 5)
+        self.assertEqual(git.text(target, "rev-parse", "HEAD"), pinned)
 
     def test_assisted_interrupted_call_is_charged_and_cannot_be_replayed(self):
         self.sign_in()
@@ -496,7 +583,7 @@ class ControlCenterTests(unittest.TestCase):
         self.assertEqual(details["result"]["outcome"], "approved")
         self.assertEqual(details["config"]["review_profile"], "STRICT")
         self.assertIn("Owner-selected review profile: STRICT", self.codex.call_args.args[1])
-        self.assertIn("genuine security defects", self.codex.call_args.args[1])
+        self.assertIn("actionable security vulnerabilities in scope", self.codex.call_args.args[1])
         self.assertEqual(git.text(target, "rev-parse", "HEAD"), head)
         self.assertEqual((target / "queue_demo.py").read_bytes(), b"value = 0\n")
         self.assertTrue(git.clean(target))

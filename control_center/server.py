@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from agentbridge import History, REVIEW_PROFILES, ROOT, resolve_config
-from bridge_assisted import can_repair_plan
+from bridge_assisted import can_repair_plan, continuation_offer
 from bridge_backend import DEFAULT_BACKEND
 from bridge_lock import Lease
 from bridge_models import discover_models
@@ -64,6 +64,12 @@ class Authorization(BaseModel):
 
 class TaskAuthorization(Authorization):
     task: str = Field(min_length=1, max_length=24)
+
+
+class ContinuationAuthorization(TaskAuthorization):
+    cycle: int = Field(strict=True, ge=2, le=26)
+    extra_invocations: int = Field(strict=True, ge=0, le=26)
+    invocation_limit: int = Field(strict=True, ge=4, le=26)
 
 
 def access_key(root):
@@ -289,7 +295,11 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
                        "artifacts": [], "events": [], "conversation": [], "result": {}, "config": {}}
         repairable = bool(state and state["mode"] == "assisted" and not state["dry_run"]
                           and state["status"] not in ACTIVE and can_repair_plan(details.get("session") or {}))
-        return details | {"state": state, "can_repair_plan": repairable}
+        continuation = None
+        if state and state["mode"] == "assisted" and not state["dry_run"] and state["status"] not in ACTIVE and details.get("session"):
+            folder = history.locate(run_id)
+            continuation = continuation_offer(details["session"], lambda name: history.optional(folder, name, None))
+        return details | {"state": state, "can_repair_plan": repairable, "continuation": continuation}
 
     @app.get("/api/runs/{run_id}/artifacts/{name}")
     def run_artifact(run_id: str, name: str):
@@ -316,6 +326,12 @@ def create_app(root=ROOT, *, manager=None, frontend=None):
         if not body.authorized:
             raise HTTPException(403, "Explicit owner authorization is required for one Manager repair call.")
         return manager.authorize_plan_repair(run_id)
+
+    @app.post("/api/runs/{run_id}/tasks/continue", status_code=202)
+    def authorize_revision(run_id: str, body: ContinuationAuthorization):
+        if not body.authorized:
+            raise HTTPException(403, "Explicit owner authorization is required to continue a revision.")
+        return manager.authorize_assisted_step(run_id, continuation=body.model_dump(exclude={"authorized"}))
 
     @app.get("/api/runs/{run_id}/events")
     async def stream_events(run_id: str, request: Request):

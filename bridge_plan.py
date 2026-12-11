@@ -10,8 +10,10 @@ TASK_ID_PATTERN = r"[a-z][a-z0-9-]{0,23}"
 TASK_ID = re.compile(TASK_ID_PATTERN)
 TASK_ID_RULE = ("Use unique task IDs of 1–24 ASCII characters starting with a lowercase letter, then lowercase "
                 "letters, digits or hyphens. Valid examples: t1, normalize-queue, add-tests.")
-SECURITY = re.compile(r"\b(?:security|auth(?:entication|orization)?|credential|permission|cryptograph\w*|"
+SECURITY = re.compile(r"\b(?:security|auth(?:entication|orization)?|credential|permission enforcement|permission escalation|"
+                      r"permission checks?|cryptograph\w*|"
                       r"sandbox|privilege|csrf|xss|injection|access control)\b", re.I)
+NO_ESCALATION = re.compile(r"\b(?:do not|never)\b[^.!?\n]{0,160}?\b(request permission escalation)\b", re.I)
 DISPOSITIONS = ("READY", "BLOCKED")
 PLAN_FIELDS = {"disposition", "summary", "tasks"}
 TASK_FIELDS = {"id", "title", "description", "dependencies", "criteria", "paths", "verification", "model",
@@ -144,14 +146,23 @@ def validate_plan(plan, policy, project, criteria, objective, profiles, *, remai
             reject("tasks", tasks, "Expected an array of task objects.")
     if errors:
         raise PlanValidationError(errors)
-    return plan | {"tasks": [task | {"effective_profile": effective_profile(task, policy, profiles, criteria, objective)}
+    return plan | {"tasks": [task | review_selection(task, policy, profiles, criteria, objective)
                             for task in plan["tasks"]]}
 
 
-def effective_profile(task, policy, profiles, criteria, objective):
+def review_selection(task, policy, profiles, criteria, objective):
     context = " ".join([objective, task["title"], task["description"], *(criteria[key] for key in task["criteria"])])
-    floor = "STRICT" if task["security_critical"] or SECURITY.search(context) else policy.minimum_profile
-    return profiles[max(profiles.index(task["profile"]), profiles.index(floor))]
+    guardrails = [match.span(1) for match in NO_ESCALATION.finditer(context)]
+    signal = next((match for match in SECURITY.finditer(context)
+                   if not any(start <= match.start() < end for start, end in guardrails)), None)
+    floor = "STRICT" if task["security_critical"] or signal else policy.minimum_profile
+    effective = profiles[max(profiles.index(task["profile"]), profiles.index(floor))]
+    reasons = [f"Owner minimum {policy.minimum_profile}; Manager recommendation {task['profile']}."]
+    if task["security_critical"]:
+        reasons.append("Manager marked the task security-critical.")
+    if signal:
+        reasons.append(f"Security-related scope matched {signal.group()!r}.")
+    return {"effective_profile": effective, "review_profile_reason": " ".join(reasons)}
 
 
 def validate_tasks(tasks, disposition, policy, project, criteria, profiles, fields, references, reject, errors):

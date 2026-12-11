@@ -1,0 +1,216 @@
+{
+  "objective": "Implement a minimal Python expense tracker in expenses.py with JSON file persistence, input validation, and spending summaries grouped by category.\n\nRepresent monetary amounts as integer cents to avoid floating-point precision issues.\n\nAdd automated unit tests in test_expenses.py using the Python standard library.\n\nBegin by reading the two authorized files using permitted file tools. Do not perform shell-based workspace discovery or request permission escalation.\n\nAgentBridge will execute verification independently.\n\nKeep the implementation simple. Do not introduce external dependencies, databases, graphical interfaces, or unrelated functionality.",
+  "criteria": {
+    "A1": "Expenses can be saved to and loaded from a local JSON file.",
+    "A2": "Each expense contains a non-empty category and a positive integer amount in cents.",
+    "A3": "Invalid categories and amounts, including booleans and floats, are rejected with ValueError.",
+    "A4": "Spending totals can be calculated and grouped by category.",
+    "A5": "An empty expense collection produces an empty summary.",
+    "A6": "Automated unit tests cover persistence, validation, and category summaries.",
+    "A7": "All configured verification tests pass.",
+    "A8": "Only expenses.py and test_expenses.py are modified."
+  },
+  "policy": {
+    "max_tasks": 1,
+    "max_invocations": 7,
+    "max_cycles": 2,
+    "implementation_models": [
+      "gemini-4-hydrogen-low"
+    ],
+    "reviewer_efforts": [
+      "low"
+    ],
+    "manager_model": "gpt-6.2-sol",
+    "manager_effort": "low",
+    "minimum_profile": "STANDARD",
+    "checkpoints": true,
+    "disposable_confirmed": false
+  },
+  "plan": {
+    "disposition": "READY",
+    "summary": "One task covers all eight owner criteria within the remaining call allowance.",
+    "tasks": [
+      {
+        "id": "expense-tracker",
+        "title": "Implement and test the Python expense tracker",
+        "description": "Begin by reading expenses.py and test_expenses.py with permitted file tools. Use Python 3.12 and the standard library to save and load expenses as local JSON, preserving category strings and integer cent amounts. Require non-empty string categories and positive integer amounts, raising ValueError for invalid values, including boolean and floating-point amounts. Sum spending in cents by category and return an empty mapping for an empty collection. Add unittest coverage with synthetic data for JSON round trips, invalid inputs, grouped totals, and empty summaries. Limit repository changes to the two authorized files. AgentBridge runs verification independently.",
+        "dependencies": [],
+        "criteria": [
+          "A1",
+          "A2",
+          "A3",
+          "A4",
+          "A5",
+          "A6",
+          "A7",
+          "A8"
+        ],
+        "paths": [
+          "expenses.py",
+          "test_expenses.py"
+        ],
+        "verification": [
+          1
+        ],
+        "model": "gemini-4-hydrogen-low",
+        "effort": "low",
+        "profile": "STANDARD",
+        "security_critical": false,
+        "effective_profile": "STRICT"
+      }
+    ]
+  },
+  "tasks": {
+    "expense-tracker": {
+      "status": "blocked",
+      "baseline": "b485d188c1f411d23aa1c8c58da3b61d9dad739e",
+      "reason": "invocation_limit"
+    }
+  },
+  "calls": [
+    {
+      "ordinal": 1,
+      "provider": "codex",
+      "role": "manager",
+      "model": "gpt-6.2-sol",
+      "cycle": 0,
+      "task": null,
+      "purpose": "plan",
+      "status": "completed",
+      "usage": {
+        "input_tokens": 14042,
+        "output_tokens": 293,
+        "cached_input_tokens": 0,
+        "reasoning_output_tokens": 0,
+        "total_tokens": null
+      },
+      "time": "2026-12-11T05:48:29.356+00:00",
+      "error": null,
+      "duration_seconds": 10.297,
+      "exit_code": 0
+    },
+    {
+      "ordinal": 2,
+      "provider": "antigravity",
+      "role": "engineer",
+      "model": "gemini-4-hydrogen-low",
+      "cycle": 1,
+      "task": "expense-tracker",
+      "purpose": null,
+      "status": "completed",
+      "usage": {
+        "input_tokens": 25419,
+        "output_tokens": 3010,
+        "cached_input_tokens": null,
+        "reasoning_output_tokens": null,
+        "total_tokens": 28429
+      },
+      "time": "2026-12-11T05:48:45.324+00:00",
+      "error": null,
+      "duration_seconds": 24.609,
+      "exit_code": 0
+    },
+    {
+      "ordinal": 3,
+      "provider": "codex",
+      "role": "reviewer",
+      "model": "gpt-6.2-sol",
+      "cycle": 1,
+      "task": "expense-tracker",
+      "purpose": null,
+      "status": "completed",
+      "usage": {
+        "input_tokens": 16431,
+        "output_tokens": 259,
+        "cached_input_tokens": 0,
+        "reasoning_output_tokens": 30,
+        "total_tokens": null
+      },
+      "time": "2026-12-11T05:49:12.338+00:00",
+      "error": null,
+      "duration_seconds": 8.969,
+      "exit_code": 0
+    },
+    {
+      "ordinal": 4,
+      "provider": "antigravity",
+      "role": "engineer",
+      "model": "gemini-4-hydrogen-low",
+      "cycle": 2,
+      "task": "expense-tracker",
+      "purpose": null,
+      "status": "completed",
+      "usage": {
+        "input_tokens": 26824,
+        "output_tokens": 2290,
+        "cached_input_tokens": null,
+        "reasoning_output_tokens": null,
+        "total_tokens": 29114
+      },
+      "time": "2026-12-11T05:49:22.357+00:00",
+      "error": null,
+      "duration_seconds": 19.297,
+      "exit_code": 0
+    },
+    {
+      "ordinal": 5,
+      "provider": "codex",
+      "role": "reviewer",
+      "model": "gpt-6.2-sol",
+      "cycle": 2,
+      "task": "expense-tracker",
+      "purpose": null,
+      "status": "completed",
+      "usage": {
+        "input_tokens": 17144,
+        "output_tokens": 341,
+        "cached_input_tokens": 0,
+        "reasoning_output_tokens": 52,
+        "total_tokens": null
+      },
+      "time": "2026-12-11T05:49:44.058+00:00",
+      "error": null,
+      "duration_seconds": 11.266,
+      "exit_code": 0
+    }
+  ],
+  "checkpoints": [],
+  "checkpoint": "b485d188c1f411d23aa1c8c58da3b61d9dad739e",
+  "starting_commit": "b485d188c1f411d23aa1c8c58da3b61d9dad739e",
+  "assessment": null,
+  "outcome": "invocation_limit",
+  "current_task": null,
+  "remaining_invocations": 2,
+  "reviews": [
+    {
+      "verdict": "REVISION_REQUIRED",
+      "summary": "The supplied diff is limited to the two authorized files, and the supplied Python 3.12 verification reports nine passing tests. The persistence implementation can still corrupt an existing expense file during an interrupted save.",
+      "findings": [
+        {
+          "severity": "HIGH",
+          "blocking": true,
+          "description": "In expenses.py, save_expenses uses Path.write_text directly on the destination. It truncates the existing file before writing the new JSON. If the process stops or the write fails after truncation, the previous expense data can be lost. A concurrent reader can also observe an empty or partially written file and fail to load it.",
+          "recommended_correction": "Write the JSON to a uniquely named temporary file in the destination directory, flush and sync it, close it, then publish it with os.replace. Clean up the temporary file on failure. Add a unit test that simulates a failed save and verifies that the previously saved expenses remain readable."
+        }
+      ]
+    },
+    {
+      "verdict": "REVISION_REQUIRED",
+      "summary": "The supplied diff changes only the two authorized files, and the supplied Python 3.12 verification reports all 10 tests passing. Static review found that ambiguous JSON can bypass validation and that some valid filenames cannot be saved.",
+      "findings": [
+        {
+          "severity": "MEDIUM",
+          "blocking": true,
+          "description": "In expenses.py:56, json.loads silently keeps the last value for a duplicate key. An expense entry with amount_cents set first to true and then to 100 loads successfully because the boolean is discarded before validation. Duplicate category keys can similarly conceal an invalid category or silently change which category receives the spending.",
+          "recommended_correction": "Reject duplicate keys during JSON decoding with ValueError. Add regression tests for duplicate category and amount_cents keys."
+        },
+        {
+          "severity": "LOW",
+          "blocking": true,
+          "description": "In expenses.py:41, the temporary filename incorporates the entire destination filename and adds more characters. A destination whose filename is within the filesystem limit can therefore fail to save because the temporary filename exceeds that limit.",
+          "recommended_correction": "Use a short, fixed prefix for the temporary file and keep it in the destination directory so the atomic replacement still works."
+        }
+      ]
+    }
+  ]
+}

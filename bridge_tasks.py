@@ -8,7 +8,7 @@ from bridge_projects import ProjectError
 
 def engineering_task(assignment, config, engineering, schema, guidance, call, record_review, *,
                      task_id=None, criteria=None, delegation=None, verification_ids=None,
-                     allow_cycle=lambda cycle: True):
+                     cycle_stop=lambda cycle: None, start_cycle=1, prior_review=None):
     project = engineering.project
     history = engineering.history
     codex = CodexAdapter(config, schema.parent if task_id else engineering.cwd, schema=schema, no_tools=bool(task_id))
@@ -57,10 +57,10 @@ def engineering_task(assignment, config, engineering, schema, guidance, call, re
         outcome, _ = review_changes(engineering.capture("1-audit"), [], 1, "1")
         return outcome or "audit_findings", None, None
     antigravity = AntigravityAdapter(config, engineering.cwd, implement=True)
-    prior_review = None
-    for cycle in range(1, config.max_review_cycles + 1):
-        if not allow_cycle(cycle):
-            break
+    for cycle in range(start_cycle, config.max_review_cycles + 1):
+        stop = cycle_stop(cycle)
+        if stop:
+            return stop, None, None
         label = f"{task_id}-{cycle}" if task_id else str(cycle)
         prompt = (
             "Implement the owner's assignment in this dedicated Git worktree. Start with the named files in "
@@ -92,4 +92,4 @@ def engineering_task(assignment, config, engineering, schema, guidance, call, re
         outcome, prior_review = review_changes(snapshot, verification, cycle, label)
         if outcome:
             return outcome, snapshot, label
-    return "invocation_limit", None, None
+    return "review_cycle_limit", None, None

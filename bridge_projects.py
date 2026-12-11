@@ -313,7 +313,7 @@ class EngineeringRun:
         return path
 
     @contextmanager
-    def session(self, dry_run=False, *, before_checkout=None, resume=None):
+    def session(self, dry_run=False, *, before_checkout=None, resume=None, check_reviewed_worktree=None):
         target = self.project.repository
         self.common = self.git.verify_root(target)
         self.git.check_index(target)
@@ -361,8 +361,11 @@ class EngineeringRun:
                 self.worktree_head = self.baseline = resume["checkpoint"]
                 self.assert_repository()
                 inspect_files(self.root)
-                require(self.git.clean(self.root) and not self.git.run(self.root, "ls-files", "--others", "-z"),
-                        "resume_dirty", "The preserved worktree contains changes after its last recorded checkpoint.")
+                if check_reviewed_worktree:
+                    check_reviewed_worktree()
+                else:
+                    require(self.git.clean(self.root) and not self.git.run(self.root, "ls-files", "--others", "-z"),
+                            "resume_dirty", "The preserved worktree contains changes after its last recorded checkpoint.")
                 yield
                 return
             self.parent.mkdir(parents=True, exist_ok=True)

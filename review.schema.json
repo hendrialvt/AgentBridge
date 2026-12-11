@@ -10,10 +10,11 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["severity", "blocking", "description", "recommended_correction"],
+        "required": ["severity", "blocking", "blocking_basis", "description", "recommended_correction"],
         "properties": {
           "severity": {"type": "string", "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"]},
           "blocking": {"type": "boolean"},
+          "blocking_basis": {"type": "string", "description": "Affected criterion ID or applicable policy rule for blocking findings; advisory otherwise."},
           "description": {"type": "string"},
           "recommended_correction": {"type": "string"}
         }

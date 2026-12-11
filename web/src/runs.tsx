@@ -118,7 +118,7 @@ function Timeline({ events }: { events: RecordedEvent[] }) {
   })}</ol> : <Blank>No events recorded yet.</Blank>
 }
 
-type Finding = { severity: string; blocking: boolean; description: string; recommended_correction: string }
+type Finding = { severity: string; blocking: boolean; blocking_basis?: string; description: string; recommended_correction: string }
 type Review = { verdict: string; summary: string; findings: Finding[] }
 type Verification = { argv: string[]; cwd: string; exit_code: number | null; duration_seconds: number; stdout: string; stderr: string; error?: { message: string } }
 type AgentRecord = { text?: string | null; error?: { message: string }; duration_seconds?: number; usage?: Counts;
@@ -159,6 +159,7 @@ function Artifact({ id, name }: { id: string; name: string }) {
       <p className="muted">Cycle {name.match(/([12])\.json$/)?.[1] || '—'} · {name}</p></div>
       {review.findings.map((finding, i) => <details className="finding" key={i}>
         <summary><strong>{finding.severity}</strong> · {finding.description}<Badge state={finding.blocking ? 'blocked' : 'non-blocking'} /></summary>
+        {finding.blocking_basis && <p>Review basis · {finding.blocking_basis}</p>}
         <p className="muted">Recommended correction · {finding.recommended_correction}</p>
       </details>)}
       {!review.findings.length && <p className="muted">No findings recorded.</p>}</div>
@@ -296,7 +297,8 @@ function SessionPlan({ detail, authorize, submitting }: { detail: Detail; author
           {detail.mode === 'assisted' && <p>Authorized paths · <code>{task.paths.join(', ')}</code></p>}
           <p>Manager recommendation · {task.model} · {task.effort} · {task.profile}</p>
           <p>Enforced review · {task.effective_profile}</p>
-          {executed?.reason && <p className="warning-text">{human(executed.reason)}</p>}
+          <p className="muted">{task.review_profile_reason || 'Profile retained from the saved plan.'}</p>
+          {executed?.reason && <p className="warning-text">{outcomeLabel(detail.mode, executed.reason)}</p>}
           {executed?.checkpoint && <p className="mono">Checkpoint {executed.checkpoint}</p>}
           {canAuthorize && next?.id === task.id && <>
             <p>Runs this task with its allowed review cycles. The last task includes the final Manager assessment.</p>
@@ -364,7 +366,7 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
   const files = (prefix: string) => detail.artifacts.filter(name => name.startsWith(prefix))
   const agentRecords = detail.artifacts.filter(name => /^\d{2}-(antigravity|codex)\.json$/.test(name))
   const usage = detail.result.usage
-  const outcome = outcomeLabel(detail.mode, detail.result.outcome || detail.state?.status)
+  const outcome = outcomeLabel(detail.mode, detail.result.error?.kind || detail.result.outcome || detail.state?.status)
   const running = active && last?.event === 'agent_started' ? last : undefined
   const elapsed = detail.started && (active || detail.ended)
     ? Math.max(0, Math.round(((active ? clock : Date.parse(detail.ended!)) - Date.parse(detail.started)) / 1000)) : null
@@ -376,10 +378,11 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
     } catch (reason) { setError((reason as Error).message) }
     finally { setCancelling(false) }
   }
-  const authorize = async (task?: string) => {
+  const authorize = async (task?: string, continuation?: NonNullable<Detail['continuation']>) => {
     setAuthorizing(true); setError('')
     try {
-      await api('/runs/' + id + (task ? '/tasks/authorize' : '/plan/repair'), 'POST', { task, authorized: true })
+      const endpoint = continuation ? '/tasks/continue' : task ? '/tasks/authorize' : '/plan/repair'
+      await api('/runs/' + id + endpoint, 'POST', { task, ...continuation, authorized: true })
       window.location.hash = 'live/' + id
       window.location.reload()
     } catch (reason) { setError((reason as Error).message) }
@@ -396,6 +399,11 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
       {detail.can_repair_plan && <Button disabled={authorizing} onClick={() => {
         if (window.confirm('Authorize one additional Codex Manager call to repair this plan?')) void authorize()
       }}>Repair Manager plan</Button>}
+      {detail.continuation && <Button disabled={authorizing} onClick={() => {
+        const offer = detail.continuation!
+        if (window.confirm(`Authorize cycle ${offer.cycle} for ${offer.task} with ${offer.extra_invocations} additional calls ` +
+          `(total allowance ${offer.invocation_limit})? The recorded review and file scope will be reused.`)) void authorize(undefined, offer)
+      }}>Continue revision · {detail.continuation.extra_invocations} additional calls</Button>}
       {detail.mode === 'autonomous' && detail.session?.checkpoint && ['cancelled', 'interrupted'].includes(detail.state?.status || '') &&
         <Button onClick={() => {
           if (window.confirm('Authorize remaining work under the original policy? Prior invocations still count.'))
@@ -415,7 +423,8 @@ export function RunPage({ id, live, back, reuse }: { id: string; live: boolean; 
       <div><span>Invocation allowance</span><strong>{detail.session?.remaining_invocations ?? detail.result.remaining_invocations
         ?? [...detail.events].reverse().find(event => event.remaining_invocations !== undefined)?.remaining_invocations
         ?? detail.config.invocation_limit ?? '—'}</strong><small>calls remaining</small></div>
-      <div><span>Final verdict</span><strong>{human(detail.result.final_verdict)}</strong><small>{elapsed == null ? 'Duration unavailable' : elapsed + ' s elapsed'}</small></div>
+      <div><span>{detail.result.final_verdict ? 'Final verdict' : 'Latest review'}</span>
+        <strong>{human(detail.result.final_verdict || detail.result.latest_review)}</strong><small>{elapsed == null ? 'Duration unavailable' : elapsed + ' s elapsed'}</small></div>
     </div>
     <div className="tabs" aria-label="Run sections">
       {['conversation', ...(['autonomous', 'assisted'].includes(detail.mode) ? ['plan'] : []), 'summary', 'timeline', 'agents', 'verification', 'findings', 'changes', 'acceptance'].map(name =>

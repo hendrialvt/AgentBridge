@@ -172,8 +172,12 @@ class ManagerSession:
         self.active_task = None
 
     @property
+    def invocation_limit(self):
+        return self.policy.max_invocations + sum(row["extra_invocations"] for row in self.state.get("continuations", []))
+
+    @property
     def remaining(self):
-        return self.policy.max_invocations - len(self.state["calls"])
+        return self.invocation_limit - len(self.state["calls"])
 
     def persist(self):
         self.history.write("session.json", {**self.state, "remaining_invocations": self.remaining})
@@ -286,6 +290,8 @@ class ManagerSession:
         return value["disposition"] == "READY"
 
     def update_task(self, task_id, status, **details):
+        if status == "running":
+            self.state["tasks"][task_id].pop("reason", None)
         self.state["tasks"][task_id].update(status=status, **details)
         self.persist()
         self.history.event("task_state", task=task_id, status=status, **details)
@@ -308,36 +314,48 @@ class ManagerSession:
             "manager_recommendations": assessment.get("recommendations", []), "updated": utc_now(),
         })
 
-    def run_tasks(self, *, single=False):
+    def run_tasks(self, *, single=False, continuation=None, prior_review=None):
         engineering = self.engineering
         if not self.state["plan"] or self.state["plan"]["disposition"] != "READY":
             return "blocked"
         tasks = self.state["plan"]["tasks"]
         states = self.state["tasks"]
-        while task := next_task(tasks, {key: entry["status"] for key, entry in states.items()}):
+        while task := (next(item for item in tasks if item["id"] == continuation["task"]) if continuation else
+                       next_task(tasks, {key: entry["status"] for key, entry in states.items()})):
             identifier = task["id"]
             others = sum(key != identifier and entry["status"] == "pending" for key, entry in states.items())
             if single and self.remaining < required_calls(others + 1):
-                return "invocation_limit"
+                return self.budget_stop()
             if self.remaining < required_calls(1):
-                return "invocation_limit"
+                return self.budget_stop()
             self.active_task = self.state["current_task"] = identifier
             engineering.task_paths = set(task["paths"])
             self.update_task(identifier, "running", baseline=engineering.baseline)
+            start_cycle = continuation["cycle"] if continuation else 1
             config = replace(self.config, antigravity_model=task["model"], codex_reasoning_effort=task["effort"],
-                             max_review_cycles=self.policy.max_cycles)
+                             max_review_cycles=start_cycle if continuation else self.policy.max_cycles)
+
+            def record_review(response, cycle, label, fields):
+                outcome, review = record_structured_review(self.history, response, cycle, label, fields)
+                self.state["latest_review"] = review["verdict"]
+                states[identifier].update(review=f"review-{label}.json", review_verdict=review["verdict"], review_cycle=cycle)
+                self.persist()
+                return outcome, review
             try:
                 outcome, snapshot, label = engineering_task(
                     self.objective, config, engineering, ROOT / "review.schema.json",
                     review_guidance_for(task["effective_profile"]), self.call,
-                    lambda response, cycle, label, fields: record_structured_review(self.history, response, cycle, label, fields),
+                    record_review,
                     task_id=identifier, criteria={key: self.criteria[key] for key in task["criteria"]},
                     delegation={"title": task["title"], "description": task["description"]},
                     verification_ids=task["verification"],
-                    allow_cycle=lambda cycle: self.remaining >= required_calls(others + 1 if cycle > 1 else 1),
+                    start_cycle=start_cycle, prior_review=prior_review,
+                    cycle_stop=lambda cycle: self.budget_stop()
+                    if self.remaining < required_calls(others + 1 if cycle > 1 else 1) else None,
                 )
                 if outcome != "approved":
-                    self.update_task(identifier, "blocked", reason=outcome)
+                    status = "revision_required" if states[identifier].get("review_verdict") == "REVISION_REQUIRED" else "blocked"
+                    self.update_task(identifier, status, reason=outcome)
                     return outcome
                 checkpoint = engineering.checkpoint(identifier, label, snapshot)
                 self.state["checkpoint"] = checkpoint
@@ -394,6 +412,9 @@ class ManagerSession:
         self.history.event("assessment_validated", verdict=value["verdict"])
         return "objective_completed" if value["verdict"] == "COMPLETE" else "blocked"
 
+    def budget_stop(self):
+        return "invocation_limit" if self.remaining == 0 else "insufficient_allowance"
+
     def finish(self, outcome, error=None, *, remember=True):
         self.state.update(outcome=outcome, error=error, current_task=None)
         self.persist()
@@ -405,7 +426,8 @@ class ManagerSession:
         result = {
             "mode": self.mode, "outcome": outcome, "project": self.engineering.project.name,
             **({"execution": self.state["execution"]} if "execution" in self.state else {}),
-            "invocations": len(calls), "remaining_invocations": self.remaining, "error": error,
+            "invocations": len(calls), "remaining_invocations": self.remaining, "invocation_limit": self.invocation_limit,
+            "error": error, "latest_review": self.state.get("latest_review"),
             "final_verdict": (self.state["assessment"] or {}).get("verdict"),
             "usage": {agent: total_calls([call for call in calls if call["provider"] == agent]) for agent in AGENTS},
             "role_usage": {role: total_calls([call for call in calls if call["role"] == role])
